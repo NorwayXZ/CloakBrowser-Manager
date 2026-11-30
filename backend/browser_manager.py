@@ -506,20 +506,22 @@ def _sync_cookie_import_extension(
     raw: str | None,
     *,
     pull_config: dict[str, Any] | None = None,
+    vault_raw: str | None = None,
 ) -> Path | None:
     """Create the profile-local MV3 extension for no-CDP cookie handling.
 
-    Two jobs: import the profile's saved Cookie JSON once (payload hash
-    guards repeats, as before), and — when ``pull_config`` is given — answer
-    cookie pull-backs from the Manager by polling its localhost endpoint
-    with the per-profile token embedded in the worker. The directory is
-    rewritten on every manual launch, so older extensions upgrade in place.
-    Without cookies and without a pull config there is nothing to do and
-    any stale directory is removed.
+    Three jobs:
+    1. Import the profile's saved Cookie JSON once (payload hash guards repeats).
+    2. Answer cookie pull-backs from the Manager over localhost with the
+       per-launch token.
+    3. Continuously back up persistent cookies into the Manager's encrypted
+       Cookie Vault and automatically restore them if Chromium's OS-encrypted
+       Cookies SQLite store ever wakes up empty (e.g. after a major kernel swap).
     """
     extension_dir = user_data_dir / COOKIE_IMPORTER_DIRNAME
     cookies = _parse_profile_cookies(raw, preserve_host_only=True)
-    if not cookies and pull_config is None:
+    vault_cookies = _parse_profile_cookies(vault_raw, preserve_host_only=True)
+    if not cookies and not vault_cookies and pull_config is None:
         shutil.rmtree(extension_dir, ignore_errors=True)
         return None
 
@@ -531,13 +533,15 @@ def _sync_cookie_import_extension(
         "manifest_version": 3,
         "name": "CloakBrowser Cookie Importer",
         "version": "2.0.0",
-        "description": "Imports this profile's saved Cookie JSON and answers the Manager's cookie pull-back requests.",
+        "description": "Imports this profile's saved Cookie JSON and keeps an encrypted login-cookie vault across kernel updates.",
         "permissions": ["cookies", "storage", "alarms"],
         "host_permissions": ["<all_urls>"],
         "background": {"service_worker": "service_worker.js"},
     }
     worker_template = r"""
 const COOKIE_PAYLOAD = __COOKIE_PAYLOAD__;
+const VAULT_COOKIES = __VAULT_COOKIES__;
+let startupReady = false;
 
 const normalizeSameSite = (value) => {
   const normalized = String(value || "").toLowerCase().replaceAll("-", "_");
@@ -570,42 +574,89 @@ const cookieDetails = (cookie) => {
   return details;
 };
 
+let initPromise = null;
 const importCookies = async () => {
-  const payload = COOKIE_PAYLOAD;
-  const state = await chrome.storage.local.get("payloadHash");
-  if (state.payloadHash === payload.hash) return;
-  let imported = 0;
-  let failed = 0;
-  for (const cookie of payload.cookies || []) {
-    const details = cookieDetails(cookie);
-    if (!details) { failed += 1; continue; }
-    try {
-      await chrome.cookies.set(details);
-      imported += 1;
-    } catch (_) {
-      failed += 1;
+  if (initPromise) return initPromise;
+  initPromise = (async () => {
+    const payload = COOKIE_PAYLOAD;
+    const state = await chrome.storage.local.get("payloadHash");
+    if (state.payloadHash !== payload.hash) {
+      let imported = 0;
+      let failed = 0;
+      for (const cookie of payload.cookies || []) {
+        const details = cookieDetails(cookie);
+        if (!details) { failed += 1; continue; }
+        try {
+          await chrome.cookies.set(details);
+          imported += 1;
+        } catch (_) {
+          failed += 1;
+        }
+      }
+      await chrome.storage.local.set({
+        payloadHash: payload.hash,
+        imported,
+        failed,
+        completedAt: new Date().toISOString(),
+      });
     }
-  }
-  await chrome.storage.local.set({
-    payloadHash: payload.hash,
-    imported,
-    failed,
-    completedAt: new Date().toISOString(),
-  });
+
+    if (Array.isArray(VAULT_COOKIES) && VAULT_COOKIES.length > 0) {
+      try {
+        const live = await chrome.cookies.getAll({});
+        const livePersistent = live.filter((c) => !c.session);
+        if (livePersistent.length === 0) {
+          const nowSec = Date.now() / 1000;
+          for (const cookie of VAULT_COOKIES) {
+            const exp = Number(cookie.expires ?? cookie.expirationDate);
+            if (Number.isFinite(exp) && exp > 0 && exp <= nowSec) continue;
+            const details = cookieDetails(cookie);
+            if (!details) continue;
+            try { await chrome.cookies.set(details); } catch (_) {}
+          }
+        }
+      } catch (_) {}
+    }
+    startupReady = true;
+  })();
+  return initPromise;
 };
 
 chrome.runtime.onInstalled.addListener(() => { void importCookies(); });
 chrome.runtime.onStartup.addListener(() => { void importCookies(); });
 void importCookies();
 
-// --- Cookie pull-back -------------------------------------------------------
-// The Manager cannot read a manual launch's cookies itself, so it leaves a
-// pending request on its localhost API; this worker polls for one, reads
-// chrome.cookies and posts the entries back with the per-profile token.
-// Cookie values only ever go to that localhost endpoint; nothing is logged.
+// --- Cookie pull-back & live vault autosave ---------------------------------
 const PULL_CONFIG = __PULL_CONFIG__;
 const PULL_POLL_MS = 4000;
+const AUTOSAVE_DEBOUNCE_MS = 2500;
 let pullInFlight = false;
+let autosaveTimer = null;
+
+const autosaveVault = async () => {
+  if (!PULL_CONFIG || !startupReady) return;
+  try {
+    const all = await chrome.cookies.getAll({});
+    const nowSec = Date.now() / 1000;
+    const persistent = all.filter((c) => !c.session && Number(c.expirationDate) > nowSec);
+    if (persistent.length === 0) return;
+    const base = `${PULL_CONFIG.apiBase}/ext/cookie-pull/${encodeURIComponent(PULL_CONFIG.profileId)}`;
+    await fetch(`${base}/autosave`, {
+      method: "POST",
+      headers: {
+        "X-Profile-Token": PULL_CONFIG.token,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ cookies: persistent }),
+    });
+  } catch (_) {}
+};
+
+const scheduleAutosave = () => {
+  if (!PULL_CONFIG) return;
+  clearTimeout(autosaveTimer);
+  autosaveTimer = setTimeout(() => { void autosaveVault(); }, AUTOSAVE_DEBOUNCE_MS);
+};
 
 const checkPullRequest = async () => {
   if (!PULL_CONFIG || pullInFlight) return;
@@ -634,6 +685,8 @@ if (PULL_CONFIG) {
   const schedulePullPoll = () => {
     setTimeout(() => { void checkPullRequest().then(schedulePullPoll); }, PULL_POLL_MS);
   };
+  chrome.cookies.onChanged.addListener(() => { scheduleAutosave(); });
+  setTimeout(() => { void autosaveVault(); }, 6000);
   // Alarms revive the worker after Chromium puts it to sleep.
   chrome.alarms.create("cookiePullPoll", { periodInMinutes: 0.5 });
   chrome.alarms.onAlarm.addListener(() => { void checkPullRequest(); });
@@ -644,6 +697,9 @@ if (PULL_CONFIG) {
     worker = worker_template.replace(
         "__COOKIE_PAYLOAD__",
         json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+    ).replace(
+        "__VAULT_COOKIES__",
+        json.dumps(vault_cookies, ensure_ascii=False, separators=(",", ":")),
     ).replace(
         "__PULL_CONFIG__",
         json.dumps(pull_config, ensure_ascii=False, separators=(",", ":")),
@@ -2759,6 +2815,13 @@ class BrowserManager:
                     height=profile.get("screen_height", 1080),
                 )
 
+            vault_raw: str | None = None
+            try:
+                from . import database as db
+                vault_raw = db.get_cookie_vault(profile_id)
+            except Exception:
+                vault_raw = None
+
             user_launch_args = list(profile.get("launch_args") or [])
             if requested_launch_mode == "manual" and browser_engine != "webkit":
                 # Every manual launch carries the cookie extension: it imports
@@ -2773,6 +2836,7 @@ class BrowserManager:
                     user_data_dir,
                     profile.get("cookies_json"),
                     pull_config=pull_config,
+                    vault_raw=vault_raw,
                 )
                 if cookie_importer is not None:
                     _append_unpacked_extension_arg(user_launch_args, cookie_importer)
@@ -3172,6 +3236,17 @@ class BrowserManager:
                         await context.add_cookies(profile_cookies)
                     except Exception as exc:
                         logger.warning("Profile cookies import failed for %s: %s", profile_id, exc)
+                elif vault_raw:
+                    try:
+                        live_c = await context.cookies()
+                        if isinstance(live_c, list) and not any(
+                            isinstance(c, dict) and float(c.get("expires") or -1) > 0 for c in live_c
+                        ):
+                            vault_c = _parse_profile_cookies(vault_raw)
+                            if vault_c:
+                                await context.add_cookies(vault_c)
+                    except Exception as exc:
+                        logger.debug("Cookie vault restore skipped for %s: %s", profile_id, exc)
                 browser_process = getattr(context, "_cloak_browser_process", None)
 
             running = RunningProfile(
@@ -3502,6 +3577,22 @@ class BrowserManager:
             running.monitor_task.cancel()
             with suppress(asyncio.CancelledError):
                 await running.monitor_task
+        if not profile_closed and running.context is not None:
+            try:
+                raw_c = await running.context.cookies()
+                if isinstance(raw_c, list):
+                    now_ts = time.time()
+                    persistent = [
+                        c for c in live_cookies_to_profile(raw_c)
+                        if not c.get("session")
+                        and isinstance((exp := c.get("expirationDate", c.get("expires"))), (int, float))
+                        and float(exp) > now_ts
+                    ]
+                    if persistent:
+                        from . import database as db
+                        db.save_cookie_vault(running.profile_id, json.dumps(persistent, ensure_ascii=False))
+            except Exception as exc:
+                logger.debug("Cookie vault snapshot before close skipped for %s: %s", running.profile_id, exc)
         if profile_closed:
             # Before a debug context's own cleanup, which would ask it to quit.
             await _terminate_process_async(running.browser_process, ask_to_quit=False)

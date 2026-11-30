@@ -33,6 +33,7 @@ GEOLOCATION_ACCURACY_METERS = 1000
 RECOMMENDED_NEW_PROFILE_OPTIONS: dict[str, Any] = {
     "noise": False,
     "storage_quota_mb": 50000,
+    "portable_cookies": True,
 }
 
 # Oldest Chromium major that understands each switch. Older kernels ignore

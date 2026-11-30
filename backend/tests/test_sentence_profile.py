@@ -226,7 +226,11 @@ def test_assemble_no_interests_gives_generic_targets():
 
 def test_assemble_fingerprint_options_are_recommended_preset():
     result = sp.assemble_spec(_spec(), sentence="x", used_template_ids=set())
-    assert result["assembled"]["fingerprint_options"] == {"noise": False, "storage_quota_mb": 50000}
+    assert result["assembled"]["fingerprint_options"] == {
+        "noise": False,
+        "storage_quota_mb": 50000,
+        "portable_cookies": True,
+    }
     assert result["assembled"]["disposable"] is False
 
 
@@ -283,7 +287,11 @@ def test_validate_assembled_filters_targets_and_forces_preset():
     payload = _assembled_payload(warmup_targets=["google", "myspace", "google", "x"])
     fields, _ = sp.validate_assembled(payload, sentence="x", used_template_ids=set())
     assert fields["warmup_targets"] == ["google", "x"]
-    assert fields["fingerprint_options"] == {"noise": False, "storage_quota_mb": 50000}
+    assert fields["fingerprint_options"] == {
+        "noise": False,
+        "storage_quota_mb": 50000,
+        "portable_cookies": True,
+    }
 
 
 def test_validate_assembled_empty_name_regenerated():

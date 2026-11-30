@@ -46,7 +46,7 @@ class LicenseState:
 
 @dataclass
 class KernelSettings:
-    auto_update: bool = True
+    auto_update: bool = False
     release_channel: str = "stable"
     pinned_version: str | None = None
 
@@ -194,8 +194,15 @@ def effective_binary(license_state: LicenseState, *, network: bool = False) -> d
 
 def read_settings(get_setting: Callable[[str], str | None]) -> KernelSettings:
     channel = get_setting(SETTING_RELEASE_CHANNEL) or "stable"
+    saved_auto = get_setting(SETTING_AUTO_UPDATE)
+    if saved_auto is None:
+        # Default to False so a routine browser launch never silently jumps across
+        # major Chromium versions and invalidates OS-encrypted cookies mid-work.
+        auto_update = os.environ.get(ENV_AUTO_UPDATE, "false").strip().lower() == "true"
+    else:
+        auto_update = saved_auto == "true"
     return KernelSettings(
-        auto_update=(get_setting(SETTING_AUTO_UPDATE) or "true") != "false",
+        auto_update=auto_update,
         release_channel="preview" if channel == "preview" else "stable",
         pinned_version=get_setting(SETTING_PINNED_VERSION) or None,
     )

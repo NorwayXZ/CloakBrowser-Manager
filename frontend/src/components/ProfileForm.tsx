@@ -376,7 +376,7 @@ function createDefaultForm(hostOS?: HostOS | null): ProfileCreateData {
     launch_args: [],
     // 新建画像的推荐预设（2026-10-21 实测：关噪声对检测分数净正面，
     // 50 GB 配额消除 BrowserScan 的无痕模式扣分）；可随时在下方切回「自动」。
-    fingerprint_options: { noise: false, storage_quota_mb: 50000 },
+    fingerprint_options: { noise: false, storage_quota_mb: 50000, portable_cookies: true },
     tags: [],
   }, getDeviceProfile(getDefaultDeviceProfileId(hostOS)));
 }

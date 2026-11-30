@@ -250,7 +250,7 @@ export function createDefaultForm(hostOS?: HostOS | null): EditorForm {
       // Recommended preset for new profiles (measured 2026-10-21): noise off
       // scores better with detectors, a 50 GB quota removes BrowserScan's
       // private-mode penalty. Both can be switched back to "自动".
-      fingerprint_options: { noise: false, storage_quota_mb: 50000 },
+      fingerprint_options: { noise: false, storage_quota_mb: 50000, portable_cookies: true },
       tags: [],
     },
     getDeviceProfile(getDefaultDeviceProfileId(hostOS)),

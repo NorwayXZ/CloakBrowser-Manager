@@ -45,6 +45,7 @@ from .host_display import primary_screen_size
 from .page_control import PageController
 from .cookie_formats import (
     CookieFormatError,
+    extension_cookies_to_profile,
     merge_cookies,
     normalize_cookie_text,
     parse_cookie_text,
@@ -477,7 +478,7 @@ async def lifespan(app: FastAPI):
     browser_mgr.vnc.validate_available()
     db.init_db()
     _settle_last_update()
-    if kernel.has_saved_settings(db.get_setting):
+    if kernel.has_saved_settings(db.get_setting) or kernel.ENV_AUTO_UPDATE not in os.environ:
         kernel.apply_settings(kernel.read_settings(db.get_setting))
     try:
         backups.snapshot_database(db.DATA_DIR)
@@ -1073,6 +1074,7 @@ async def reset_profile(profile_id: str, req: ProfileResetRequest):
                 native=browser_mgr._browser_engine(profile) == "system_chrome",
             )
             updated = db.update_profile(profile_id, **fields)
+            db.clear_cookie_vault(profile_id)
             mail_count, vault_count = db.release_profile_bindings(profile_id, req.bindings)
     except RuntimeError as exc:
         raise HTTPException(status_code=409, detail="环境正在启动，等它启动完或关掉后再重置") from exc
@@ -2867,6 +2869,29 @@ async def cookie_pull_result(profile_id: str, request: Request, raw: dict = Body
     if not accepted:
         raise HTTPException(status_code=403, detail="导回请求无效或已过期")
     return {"ok": True}
+
+
+@app.post("/ext/cookie-pull/{profile_id}/autosave", include_in_schema=False)
+async def cookie_pull_autosave(profile_id: str, request: Request, raw: dict = Body(...)):
+    """Background live-cookie vault backup from the profile's own extension."""
+    _require_local(request)
+    token = request.headers.get("x-profile-token")
+    if not browser_mgr.cookie_pulls.token_valid(profile_id, token):
+        raise HTTPException(status_code=403, detail="无效的运行令牌")
+    raw_cookies = raw.get("cookies")
+    if not isinstance(raw_cookies, list):
+        return {"ok": True, "saved": 0}
+    cookies = extension_cookies_to_profile(raw_cookies)
+    now_ts = time.time()
+    persistent = [
+        c for c in cookies
+        if not c.get("session")
+        and isinstance((exp := c.get("expirationDate", c.get("expires"))), (int, float))
+        and float(exp) > now_ts
+    ]
+    if persistent:
+        db.save_cookie_vault(profile_id, json.dumps(persistent, ensure_ascii=False))
+    return {"ok": True, "saved": len(persistent)}
 
 
 @app.get("/api/profiles/{profile_id}/fingerprint-report")

@@ -718,7 +718,7 @@ class KernelLicenseKeyRequest(BaseModel):
 
 
 class KernelSettingsModel(BaseModel):
-    auto_update: bool = True
+    auto_update: bool = False
     release_channel: Literal["stable", "preview"] = "stable"
     pinned_version: str | None = None
 

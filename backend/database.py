@@ -956,10 +956,33 @@ def restore_profile(profile_id: str) -> dict[str, Any] | None:
 
 
 def purge_profile(profile_id: str) -> bool:
+    clear_cookie_vault(profile_id)
     with get_db() as conn:
         cursor = conn.execute("DELETE FROM profiles WHERE id = ?", (profile_id,))
         conn.commit()
         return cursor.rowcount > 0
+
+
+def _cookie_vault_key(profile_id: str) -> str:
+    return f"cookie_vault:{profile_id}"
+
+
+def save_cookie_vault(profile_id: str, cookies_json: str) -> None:
+    """Persist an encrypted snapshot of a profile's live persistent cookies."""
+    encrypted = encrypt_value(cookies_json)
+    if encrypted:
+        set_setting(_cookie_vault_key(profile_id), encrypted)
+
+
+def get_cookie_vault(profile_id: str) -> str | None:
+    """Read and decrypt the last autosaved persistent cookie snapshot, if any."""
+    raw = get_setting(_cookie_vault_key(profile_id))
+    return decrypt_value(raw) if raw else None
+
+
+def clear_cookie_vault(profile_id: str) -> None:
+    """Delete any autosaved cookie vault snapshot when resetting or purging."""
+    delete_setting(_cookie_vault_key(profile_id))
 
 
 def release_profile_bindings(profile_id: str, action: str) -> tuple[int, int]:

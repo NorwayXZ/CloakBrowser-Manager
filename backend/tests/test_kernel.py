@@ -192,7 +192,7 @@ def test_overview_lists_cached_kernels_and_marks_the_one_in_use(app_client: Test
         ("chromium-154.0.8037.57.1-pro", True, 7, True),
         ("chromium-145.0.7632.109.2", False, 5, False),
     ]
-    assert body["settings"] == {"auto_update": True, "release_channel": "stable", "pinned_version": None}
+    assert body["settings"] == {"auto_update": False, "release_channel": "stable", "pinned_version": None}
 
 
 def test_paid_and_keyless_licenses_can_pin(wrapper):

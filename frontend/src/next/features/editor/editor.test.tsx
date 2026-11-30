@@ -146,16 +146,17 @@ describe("extra fingerprint options", () => {
     fireEvent.click(radio("WebRTC", "指定 IP"));
     fireEvent.change(screen.getByPlaceholderText("例如 203.0.113.9"), { target: { value: "203.0.113.9" } });
     fireEvent.click(radio("地理位置", "禁止"));
-    fireEvent.click(screen.getByRole("checkbox", { name: /跨电脑 Cookie/ }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /第三方 Cookie/ }));
     fireEvent.click(screen.getByRole("checkbox", { name: /Windows 语音列表/ }));
     expect((await create(fetchMock)).fingerprint_options).toEqual({
       noise: false,
       storage_quota_mb: 50000,
+      portable_cookies: true,
       brand: "Edge",
       webrtc: "custom",
       webrtc_ip: "203.0.113.9",
       geolocation: "block",
-      portable_cookies: true,
+      allow_3p_cookies: true,
       speech_voices: false,
     });
   });
@@ -166,6 +167,7 @@ describe("extra fingerprint options", () => {
     const body = await create(fetchMock);
     expect(body.fingerprint_options.noise).toBe(false);
     expect(body.fingerprint_options.storage_quota_mb).toBe(50000);
+    expect(body.fingerprint_options.portable_cookies).toBe(true);
   });
 
   it("rolls the noise and quota preset back to kernel defaults", async () => {

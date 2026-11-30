@@ -60,13 +60,14 @@ def test_create_profile_invalid_platform(app_client: TestClient):
 
 
 def test_create_profile_applies_recommended_fingerprint_defaults(app_client: TestClient):
-    # 2026-10-21 WEI-approved preset: new profiles get noise off +
-    # 50 GB storage quota when the caller sends no fingerprint_options.
+    # Recommended preset: new profiles get noise off + 50 GB storage quota + portable cookies
+    # when the caller sends no fingerprint_options.
     resp = app_client.post("/api/profiles", json={"name": "Defaults"})
     assert resp.status_code == 201
     options = resp.json()["fingerprint_options"]
     assert options["noise"] is False
     assert options["storage_quota_mb"] == 50000
+    assert options["portable_cookies"] is True
 
 
 def test_create_profile_keeps_explicit_fingerprint_options(app_client: TestClient):

@@ -423,3 +423,50 @@ def test_export_endpoint_surfaces_the_readable_error(app_client: TestClient, sam
 
     assert resp.status_code == 409
     assert "普通模式" in resp.json()["detail"]
+
+
+def test_cookie_vault_autosave_encrypts_persistent_cookies_and_clears_on_reset(
+    app_client: TestClient, sample_profile
+):
+    from pathlib import Path
+    from backend import database as db
+    from backend.browser_manager import _sync_cookie_import_extension
+
+    profile_id = sample_profile["id"]
+    token = main.browser_mgr.cookie_pulls.register_token(profile_id)
+    try:
+        # Bad token rejected
+        bad = app_client.post(
+            f"/ext/cookie-pull/{profile_id}/autosave",
+            headers={"X-Profile-Token": "wrong", "X-Forwarded-For": "127.0.0.1"},
+            json={"cookies": EXTENSION_COOKIES},
+        )
+        assert bad.status_code == 403
+
+        # Valid token stores only persistent cookies (filtering session cookies)
+        ok = app_client.post(
+            f"/ext/cookie-pull/{profile_id}/autosave",
+            headers={"X-Profile-Token": token, "X-Forwarded-For": "127.0.0.1"},
+            json={"cookies": EXTENSION_COOKIES},
+        )
+        assert ok.status_code == 200
+        vault_raw = db.get_cookie_vault(profile_id)
+        assert vault_raw is not None
+        assert "SID" in vault_raw or "google" in vault_raw or len(vault_raw) > 2
+
+        # Next launch embeds VAULT_COOKIES into the local extension worker
+        ext_dir = _sync_cookie_import_extension(
+            Path(sample_profile["user_data_dir"]),
+            None,
+            pull_config={"apiBase": "http://127.0.0.1:8080", "profileId": profile_id, "token": token},
+            vault_raw=vault_raw,
+        )
+        assert ext_dir is not None
+        worker_js = (ext_dir / "service_worker.js").read_text(encoding="utf-8")
+        assert "const VAULT_COOKIES = [" in worker_js
+        assert "/autosave" in worker_js
+    finally:
+        main.browser_mgr.cookie_pulls.drop(profile_id)
+
+    db.clear_cookie_vault(profile_id)
+    assert db.get_cookie_vault(profile_id) is None

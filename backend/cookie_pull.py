@@ -70,6 +70,10 @@ class CookiePullChannel:
         expected = self._tokens.get(profile_id)
         return bool(expected) and bool(token) and hmac.compare_digest(expected, token)
 
+    def token_valid(self, profile_id: str, token: str | None) -> bool:
+        """Verify that ``token`` matches the active launch token of ``profile_id``."""
+        return self._token_valid(profile_id, token)
+
     def drop(self, profile_id: str) -> None:
         """Forget a profile's token and fail any pull still waiting on it."""
         self._tokens.pop(profile_id, None)
