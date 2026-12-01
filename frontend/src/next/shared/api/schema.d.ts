@@ -2692,6 +2692,8 @@ export interface components {
             name: string;
             /** Pro */
             pro: boolean;
+            /** Profiles Count */
+            profiles_count?: number;
             /** Size Bytes */
             size_bytes: number;
             /** Version */
@@ -2841,6 +2843,8 @@ export interface components {
         LaunchResponse: {
             /** Browser Engine */
             browser_engine?: string | null;
+            /** Kernel Version */
+            kernel_version?: string | null;
             /** Cdp Url */
             cdp_url?: string | null;
             /** Display */
@@ -3348,6 +3352,8 @@ export interface components {
             auto_launch: boolean;
             /** Browser Engine */
             browser_engine?: string | null;
+            /** Kernel Version */
+            kernel_version?: string | null;
             /** Cdp Url */
             cdp_url?: string | null;
             /**
@@ -3534,6 +3540,8 @@ export interface components {
             } | null;
             /** Browser Engine */
             browser_engine?: string | null;
+            /** Kernel Version */
+            kernel_version?: string | null;
             /** Cdp Url */
             cdp_url?: string | null;
             /** Display */

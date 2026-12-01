@@ -260,7 +260,7 @@ function KernelPanel({ info, refreshing, onRefresh }: { info: KernelOverview; re
             checked={draft.auto_update}
             onCheckedChange={(auto_update) => setDraft({ ...draft, auto_update })}
             label="启动浏览器时自动下载新内核"
-            description="关闭后一直用已下载的版本，需要时到这里手动更新。"
+            description="开启后，新创建的环境会自动使用最新内核；以前创建的老环境会一直保持它们原来的老内核，不会自动换内核掉登录。"
           />
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <FormField label="更新渠道" description="预览版更早拿到新 Chrome 版本，但可能不稳定；没有预览版时自动用稳定版。">
@@ -327,6 +327,9 @@ function KernelPanel({ info, refreshing, onRefresh }: { info: KernelOverview; re
                           <CheckCircle2 className="h-3 w-3" aria-hidden />
                           正在使用
                         </Badge>
+                      )}
+                      {(item.profiles_count ?? 0) > 0 && (
+                        <Badge>{item.profiles_count} 个环境保持</Badge>
                       )}
                     </div>
                   </TD>

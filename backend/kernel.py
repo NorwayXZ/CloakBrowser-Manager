@@ -14,7 +14,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .cloak_runtime import _version_core, inspect_cloak_runtime
+from .cloak_runtime import (
+    _version_core,
+    inspect_cloak_runtime,
+    read_profile_last_version,
+    resolve_cached_kernel_binary,
+)
 
 KERNEL_DIR_RE = re.compile(r"^chromium-(\d+(?:\.\d+){3,4})(-pro)?$")
 
@@ -46,7 +51,7 @@ class LicenseState:
 
 @dataclass
 class KernelSettings:
-    auto_update: bool = False
+    auto_update: bool = True
     release_channel: str = "stable"
     pinned_version: str | None = None
 
@@ -58,6 +63,7 @@ class InstalledKernel:
     pro: bool
     size_bytes: int
     in_use: bool
+    profiles_count: int = 0
 
 
 @dataclass
@@ -194,15 +200,8 @@ def effective_binary(license_state: LicenseState, *, network: bool = False) -> d
 
 def read_settings(get_setting: Callable[[str], str | None]) -> KernelSettings:
     channel = get_setting(SETTING_RELEASE_CHANNEL) or "stable"
-    saved_auto = get_setting(SETTING_AUTO_UPDATE)
-    if saved_auto is None:
-        # Default to False so a routine browser launch never silently jumps across
-        # major Chromium versions and invalidates OS-encrypted cookies mid-work.
-        auto_update = os.environ.get(ENV_AUTO_UPDATE, "false").strip().lower() == "true"
-    else:
-        auto_update = saved_auto == "true"
     return KernelSettings(
-        auto_update=auto_update,
+        auto_update=(get_setting(SETTING_AUTO_UPDATE) or "true") != "false",
         release_channel="preview" if channel == "preview" else "stable",
         pinned_version=get_setting(SETTING_PINNED_VERSION) or None,
     )
@@ -254,7 +253,44 @@ def _dir_size(path: Path) -> int:
     return total
 
 
-def list_installed(cache_dir: Path, in_use_dir: str | None) -> list[InstalledKernel]:
+def _bound_profile_counts(cache_dir: Path, prefer_pro: bool) -> dict[str, int]:
+    """How many existing profiles (including soft-deleted ones in Trash) rely on each cached kernel."""
+    counts: dict[str, int] = {}
+    if not cache_dir.is_dir():
+        return counts
+    try:
+        from . import database as db
+
+        profiles = [*db.list_profiles(), *db.list_deleted_profiles()]
+    except Exception:
+        return counts
+
+    for profile in profiles:
+        if profile.get("browser_engine") in {"system_chrome", "webkit"}:
+            continue
+        bound = (profile.get("kernel_version") or "").strip() or read_profile_last_version(
+            profile.get("user_data_dir")
+        )
+        if not bound:
+            continue
+        exe, _ = resolve_cached_kernel_binary(
+            bound, cache_dir=cache_dir, prefer_pro=prefer_pro, use_cache=False
+        )
+        if exe is None:
+            continue
+        for parent in (exe, *exe.parents):
+            if parent.parent == cache_dir:
+                counts[parent.name] = counts.get(parent.name, 0) + 1
+                break
+    return counts
+
+
+def list_installed(
+    cache_dir: Path,
+    in_use_dir: str | None,
+    *,
+    profile_counts: dict[str, int] | None = None,
+) -> list[InstalledKernel]:
     if not cache_dir.is_dir():
         return []
     kernels = []
@@ -262,12 +298,14 @@ def list_installed(cache_dir: Path, in_use_dir: str | None) -> list[InstalledKer
         match = KERNEL_DIR_RE.fullmatch(entry.name)
         if not match or not entry.is_dir():
             continue
+        bound_count = (profile_counts or {}).get(entry.name, 0)
         kernels.append(InstalledKernel(
             name=entry.name,
             version=match.group(1),
             pro=bool(match.group(2)),
             size_bytes=_dir_size(entry),
-            in_use=bool(in_use_dir) and Path(in_use_dir).name == entry.name,
+            in_use=(bool(in_use_dir) and Path(in_use_dir).name == entry.name) or bound_count > 0,
+            profiles_count=bound_count,
         ))
 
     def sort_key(kernel: InstalledKernel) -> tuple[int, ...]:
@@ -283,6 +321,7 @@ def overview(settings: KernelSettings) -> KernelOverview:
     license_state = resolve_license()
     binary = effective_binary(license_state)
     cache_dir = get_cache_dir()
+    counts = _bound_profile_counts(cache_dir, license_state.entitled_pro)
     return KernelOverview(
         wrapper_version=getattr(cloakbrowser, "__version__", None),
         platform=get_platform_tag(),
@@ -293,7 +332,7 @@ def overview(settings: KernelSettings) -> KernelOverview:
         installed=bool(binary.get("installed")),
         pinned=bool(binary.get("pinned")),
         bundled_version=binary.get("bundled_version"),
-        installed_kernels=list_installed(cache_dir, binary.get("cache_dir")),
+        installed_kernels=list_installed(cache_dir, binary.get("cache_dir"), profile_counts=counts),
     )
 
 
@@ -372,16 +411,20 @@ def update(settings: KernelSettings) -> dict[str, Any]:
 
 
 def delete_kernel(name: str) -> int:
-    """Remove one cached kernel folder that is not the one launches use."""
+    """Remove one cached kernel folder that is neither active nor bound by existing profiles."""
     from cloakbrowser.config import get_cache_dir
 
     if not KERNEL_DIR_RE.fullmatch(name):
         raise KernelError("不是内核目录。")
     license_state = resolve_license()
+    cache_dir = get_cache_dir()
     in_use = effective_binary(license_state).get("cache_dir")
     if in_use and Path(in_use).name == name:
         raise KernelError("这是正在使用的内核，不能删除。")
-    target = get_cache_dir() / name
+    bound_count = _bound_profile_counts(cache_dir, license_state.entitled_pro).get(name, 0)
+    if bound_count > 0:
+        raise KernelError(f"还有 {bound_count} 个已创建的环境保持在这个旧内核上（用于保留登录状态与指纹），不能删除。")
+    target = cache_dir / name
     if not target.is_dir():
         raise KernelError("这个内核目录已经不存在。")
     size = _dir_size(target)

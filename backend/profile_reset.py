@@ -163,6 +163,8 @@ def fresh_identity(profile: dict[str, Any], *, host_os: str | None, native: bool
         "locale": None,
         # Imported cookies are injected at every launch; a fresh browser has none.
         "cookies_json": None,
+        # A reset identity starts fresh on the current latest kernel.
+        "kernel_version": None,
     }
     return fields
 
@@ -189,6 +191,7 @@ def _fresh_iphone(profile: dict[str, Any]) -> dict[str, Any]:
         "timezone": None,
         "locale": None,
         "cookies_json": None,
+        "kernel_version": None,
     }
 
 

@@ -298,7 +298,7 @@ function Editor({
                 {saveError}
               </Banner>
             )}
-            <BasicSection ref={nameRef} editor={editor} profileId={profile?.id ?? null} groups={groups} hostOS={hostOS} nameError={nameError} onNameChange={() => setNameError(null)} seedDeviceLabel={seedDeviceLabel(profile)} />
+            <BasicSection ref={nameRef} editor={editor} profileId={profile?.id ?? null} kernelVersion={profile?.kernel_version ?? null} groups={groups} hostOS={hostOS} nameError={nameError} onNameChange={() => setNameError(null)} seedDeviceLabel={seedDeviceLabel(profile)} />
             <ProxySection editor={editor} presets={presets} />
             <FingerprintSection editor={editor} hostOS={hostOS} hostScreen={hostScreen} isEdit={isEdit} />
             <MoreFingerprintSection editor={editor} hostOS={hostOS} />

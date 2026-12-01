@@ -4,8 +4,16 @@ from __future__ import annotations
 
 import os
 import re
+import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+
+_INSTALLED_KERNEL_RE = re.compile(r"^chromium-(\d+(?:\.\d+){3,4})(-pro)?$")
+_LAST_VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,4}$")
+_KERNEL_SCAN_CACHE: dict[tuple[str, bool], tuple[float, list[tuple[int, tuple[int, ...], str, Path]]]] = {}
+_KERNEL_SCAN_TTL = 2.0
 
 
 @dataclass(frozen=True)
@@ -94,3 +102,146 @@ def inspect_cloak_runtime(*, ensure_binary: bool = False) -> CloakRuntimeInfo:
         binary_version=binary_version,
         binary_verified=binary_verified,
     )
+
+
+def read_profile_last_version(user_data_dir: str | os.PathLike[str] | None) -> str | None:
+    """Read Chromium's ``Last Version`` marker from an existing profile folder."""
+    if not user_data_dir:
+        return None
+    try:
+        raw = (Path(user_data_dir) / "Last Version").read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return None
+    return raw if _LAST_VERSION_RE.fullmatch(raw) else None
+
+
+def _executable_inside_kernel_dir(kernel_dir: Path) -> Path | None:
+    if sys.platform == "darwin":
+        candidates = (
+            kernel_dir / "Chromium.app" / "Contents" / "MacOS" / "Chromium",
+            kernel_dir / "chrome",
+        )
+    elif sys.platform == "win32":
+        candidates = (kernel_dir / "chrome.exe", kernel_dir / "chrome")
+    else:
+        candidates = (kernel_dir / "chrome",)
+    for exe in candidates:
+        try:
+            if exe.is_file() and exe.stat().st_size > 0:
+                return exe
+        except OSError:
+            continue
+    return None
+
+
+def _scan_installed_kernels(
+    cache_dir: Path,
+    prefer_pro: bool,
+    *,
+    use_cache: bool = True,
+) -> list[tuple[int, tuple[int, ...], str, Path]]:
+    cache_key = (os.fspath(cache_dir), prefer_pro)
+    now = time.monotonic()
+    if use_cache:
+        cached = _KERNEL_SCAN_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < _KERNEL_SCAN_TTL:
+            return cached[1]
+
+    installed: list[tuple[int, tuple[int, ...], str, Path]] = []
+    try:
+        entries = list(cache_dir.iterdir())
+    except OSError:
+        return []
+
+    for entry in entries:
+        match = _INSTALLED_KERNEL_RE.fullmatch(entry.name)
+        if not match or not entry.is_dir():
+            continue
+        exe = _executable_inside_kernel_dir(entry)
+        if exe is None:
+            continue
+        ver_str = match.group(1)
+        is_pro = bool(match.group(2))
+        pro_rank = 1 if is_pro == prefer_pro else 0
+        ver_tuple = tuple(int(p) for p in ver_str.split("."))
+        installed.append((pro_rank, ver_tuple, ver_str, exe))
+
+    installed.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    _KERNEL_SCAN_CACHE[cache_key] = (now, installed)
+    return installed
+
+
+def resolve_cached_kernel_binary(
+    requested_version: str | None,
+    *,
+    cache_dir: Path | None = None,
+    prefer_pro: bool | None = None,
+    use_cache: bool = True,
+) -> tuple[Path | None, str | None]:
+    """Find an already-installed CloakBrowser kernel matching ``requested_version``.
+
+    Existing profiles keep the kernel they were created/opened with so automatic
+    updates for new profiles never invalidate old OS-encrypted cookies or mutate
+    an established account's TLS / User-Agent / device fingerprint.
+
+    Matches in decreasing specificity:
+    1. Exact version (``156.0.8078.47.1``);
+    2. First 4 segments (``156.0.8078.47`` -> ``156.0.8078.47.1``);
+    3. First 3 segments (``156.0.8078.80`` brand patch -> ``156.0.8078.47.1``);
+    4. Major version (``156.*`` -> newest cached ``156.*``).
+    """
+    target = _version_core((requested_version or "").strip())
+    if not target or not _LAST_VERSION_RE.fullmatch(target):
+        return None, None
+
+    if cache_dir is None:
+        try:
+            from cloakbrowser.config import get_cache_dir
+            cache_dir = get_cache_dir()
+        except Exception:
+            return None, None
+    if not cache_dir.is_dir():
+        return None, None
+
+    if prefer_pro is None:
+        try:
+            from cloakbrowser.license import resolve_license_key
+            prefer_pro = bool(resolve_license_key())
+        except Exception:
+            prefer_pro = True
+
+    installed = _scan_installed_kernels(cache_dir, prefer_pro, use_cache=use_cache)
+    if not installed:
+        return None, None
+
+    target_parts = target.split(".")
+
+    for tier in ("exact", "four", "three", "major"):
+        for _rank, _vtuple, ver_str, exe in installed:
+            cand_parts = ver_str.split(".")
+            if tier == "exact" and ver_str == target:
+                return exe, ver_str
+            if tier == "four" and len(target_parts) >= 4 and cand_parts[:4] == target_parts[:4]:
+                return exe, ver_str
+            if tier == "three" and len(target_parts) >= 3 and cand_parts[:3] == target_parts[:3]:
+                return exe, ver_str
+            if tier == "major" and cand_parts[0] == target_parts[0]:
+                return exe, ver_str
+
+    return None, None
+
+
+def effective_profile_kernel_version(
+    profile: dict[str, Any],
+    *,
+    cache_dir: Path | None = None,
+) -> str:
+    """The Chromium kernel version a profile will actually run with."""
+    bound = (profile.get("kernel_version") or "").strip() or read_profile_last_version(
+        profile.get("user_data_dir")
+    )
+    if bound:
+        _, resolved = resolve_cached_kernel_binary(bound, cache_dir=cache_dir)
+        if resolved:
+            return resolved
+    return get_effective_chromium_version()

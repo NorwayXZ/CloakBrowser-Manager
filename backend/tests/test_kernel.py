@@ -192,7 +192,7 @@ def test_overview_lists_cached_kernels_and_marks_the_one_in_use(app_client: Test
         ("chromium-154.0.8037.57.1-pro", True, 7, True),
         ("chromium-145.0.7632.109.2", False, 5, False),
     ]
-    assert body["settings"] == {"auto_update": False, "release_channel": "stable", "pinned_version": None}
+    assert body["settings"] == {"auto_update": True, "release_channel": "stable", "pinned_version": None}
 
 
 def test_paid_and_keyless_licenses_can_pin(wrapper):
@@ -409,3 +409,84 @@ def test_same_pro_build_is_not_reported_as_an_update(
     assert resp.json()["updated"] is False
     assert resp.json()["restart_required"] is False
     assert "已是最新" in resp.json()["message"]
+
+
+def _make_platform_kernel_exe(cache: Path, dir_name: str) -> Path:
+    kdir = cache / dir_name
+    if sys.platform == "darwin":
+        exe = kdir / "Chromium.app" / "Contents" / "MacOS" / "Chromium"
+    elif sys.platform == "win32":
+        exe = kdir / "chrome.exe"
+    else:
+        exe = kdir / "chrome"
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    exe.write_bytes(b"#!/bin/sh\n")
+    exe.chmod(0o755)
+    return exe
+
+
+@pytest.mark.asyncio
+async def test_existing_profiles_keep_old_kernel_while_new_profiles_bind_latest(
+    app_client: TestClient, wrapper, monkeypatch: pytest.MonkeyPatch,
+):
+    from unittest.mock import AsyncMock
+    from backend import browser_manager as bm_mod
+    from backend import database as db
+    from backend.browser_manager import BrowserManager
+    from backend.runtime import RuntimeConfig
+
+    wrapper.license = FREE_KEY
+    exe_156 = _make_platform_kernel_exe(wrapper.cache, "chromium-156.0.8078.47.1-pro")
+    exe_158 = _make_platform_kernel_exe(wrapper.cache, "chromium-158.0.8127.36.1-pro")
+    wrapper.effective = {"version": "158.0.8127.36.1", "cache_dir": str(exe_158.parents[3] if sys.platform == "darwin" else exe_158.parent)}
+
+    # 1. Pre-existing profile created on 156 (with --fingerprint-brand-version=.80 in Last Version)
+    old_profile = db.create_profile(name="Old Gmail 156", browser_engine="cloakbrowser", platform="macos")
+    udd_old = Path(old_profile["user_data_dir"])
+    udd_old.mkdir(parents=True, exist_ok=True)
+    (udd_old / "Last Version").write_text("156.0.8078.80\n", encoding="utf-8")
+
+    # init_db backfills kernel_version -> 156.0.8078.47.1
+    db.init_db()
+    refreshed_old = db.get_profile(old_profile["id"])
+    assert refreshed_old["kernel_version"] == "156.0.8078.47.1"
+
+    # Kernel center marks 156 as in_use (profiles_count=1) and refuses deletion!
+    overview = app_client.get("/api/kernel").json()
+    by_name = {k["name"]: k for k in overview["installed_kernels"]}
+    assert by_name["chromium-156.0.8078.47.1-pro"]["in_use"] is True
+    assert by_name["chromium-156.0.8078.47.1-pro"]["profiles_count"] == 1
+    del_resp = app_client.delete("/api/kernel/versions/chromium-156.0.8078.47.1-pro")
+    assert del_resp.status_code == 400
+    assert "保持在这个旧内核" in del_resp.json()["detail"]
+
+    # 2. Launching the old profile runs exe_156 (NOT 158!)
+    launched_calls: list[dict] = []
+
+    def fake_manual_launch(**kwargs):
+        launched_calls.append(kwargs)
+        proc = MagicMock()
+        proc.poll.return_value = None
+        proc._cloak_binary_path = kwargs.get("binary_path") or exe_158
+        return proc
+
+    monkeypatch.setattr(bm_mod, "_launch_cloakbrowser_manual_process", fake_manual_launch)
+    monkeypatch.setattr(bm_mod, "get_effective_chromium_version", lambda: "158.0.8127.36.1")
+    monkeypatch.setattr(bm_mod, "fetch_proxy_geo", AsyncMock(return_value={"ip": "198.51.100.1"}))
+
+    mgr = BrowserManager(RuntimeConfig("macos", "native", "native-window", db.DATA_DIR))
+    monkeypatch.setattr(mgr, "_wait_for_manual_start", AsyncMock())
+    monkeypatch.setattr(mgr, "_watch_process", AsyncMock())
+    monkeypatch.setattr(mgr, "_watch_macos_windows", AsyncMock())
+    monkeypatch.setattr(mgr, "_watch_language_choice", AsyncMock())
+
+    await mgr.launch(refreshed_old, launch_mode="manual")
+    assert launched_calls[-1]["binary_path"] == exe_156
+    assert launched_calls[-1]["kernel_version"] == "156.0.8078.47.1"
+
+    # 3. Brand-new profile launches on latest (158) and permanently binds to 158.0.8127.36.1
+    new_profile = db.create_profile(name="New Profile 158", browser_engine="cloakbrowser", platform="macos")
+    assert new_profile["kernel_version"] is None
+    await mgr.launch(new_profile, launch_mode="manual")
+    assert "binary_path" not in launched_calls[-1]
+    assert db.get_profile(new_profile["id"])["kernel_version"] == "158.0.8127.36.1"

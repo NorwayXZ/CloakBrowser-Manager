@@ -26,10 +26,10 @@ CONFIGURATION_SCHEMA_VERSION = 1
 # idempotent ALTER TABLEs in init_db; this number only lets a program notice
 # that the data was last written by a newer one (a downgrade), whose layout it
 # cannot be sure to read. Raise it whenever a migration is added.
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 SETTING_SCHEMA_VERSION = "db.schema_version"
 CONFIGURATION_PROFILE_FIELDS = (
-    "name", "browser_engine", "device_profile", "fingerprint_seed", "proxy", "proxy_connection_mode", "relay_id", "proxy_id", "timezone", "locale", "platform",
+    "name", "browser_engine", "kernel_version", "device_profile", "fingerprint_seed", "proxy", "proxy_connection_mode", "relay_id", "proxy_id", "timezone", "locale", "platform",
     "user_agent", "screen_width", "screen_height", "gpu_vendor", "gpu_renderer", "hardware_concurrency",
     "device_memory", "humanize", "human_preset", "headless", "geoip", "clipboard_sync", "auto_launch",
     "color_scheme", "group_name", "account_platform", "cookies_json", "startup_urls", "launch_args",
@@ -322,6 +322,34 @@ def init_db():
             conn.commit()
         if "evolution_interval_hours" not in cols:
             conn.execute("ALTER TABLE profiles ADD COLUMN evolution_interval_hours INTEGER DEFAULT 24")
+            conn.commit()
+        if "kernel_version" not in cols:
+            conn.execute("ALTER TABLE profiles ADD COLUMN kernel_version TEXT")
+            conn.commit()
+
+        # Backfill kernel_version for pre-existing CloakBrowser profiles from
+        # Chromium's on-disk "Last Version" file so automatic kernel updates
+        # only apply to newly created profiles while old profiles keep their
+        # original kernel, TLS/UA fingerprint, and OS-encrypted Cookies.
+        from .cloak_runtime import read_profile_last_version, resolve_cached_kernel_binary
+
+        unpinned_rows = conn.execute(
+            """SELECT id, user_data_dir FROM profiles
+               WHERE kernel_version IS NULL
+                 AND (browser_engine IS NULL OR browser_engine NOT IN ('system_chrome', 'webkit'))"""
+        ).fetchall()
+        backfilled = 0
+        for row in unpinned_rows:
+            last_ver = read_profile_last_version(row["user_data_dir"])
+            if not last_ver:
+                continue
+            _, resolved_ver = resolve_cached_kernel_binary(last_ver)
+            conn.execute(
+                "UPDATE profiles SET kernel_version = ? WHERE id = ?",
+                (resolved_ver or last_ver, row["id"]),
+            )
+            backfilled += 1
+        if backfilled:
             conn.commit()
 
         # Older releases stored Retina panel pixels instead of the logical CSS
@@ -704,7 +732,7 @@ def create_profile(
     with get_db() as conn:
         conn.execute(
             """INSERT INTO profiles (
-                id, name, browser_engine, device_profile, fingerprint_seed, proxy, proxy_connection_mode, relay_id, proxy_id, timezone, locale, platform,
+                id, name, browser_engine, kernel_version, device_profile, fingerprint_seed, proxy, proxy_connection_mode, relay_id, proxy_id, timezone, locale, platform,
                 user_agent, screen_width, screen_height, gpu_vendor, gpu_renderer,
                 hardware_concurrency, device_memory, humanize, human_preset, headless, geoip,
                 clipboard_sync, auto_launch, color_scheme, group_name, account_platform,
@@ -712,10 +740,11 @@ def create_profile(
                 warmup_enabled, warmup_daily_max, warmup_targets, warmup_persona,
                 evolution_enabled, evolution_interval_hours,
                 user_data_dir, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 profile_id, name,
                 fields.get("browser_engine", "auto"),
+                fields.get("kernel_version"),
                 fields.get("device_profile"),
                 seed,
                 encrypt_value(fields.get("proxy")),
@@ -861,7 +890,7 @@ def update_profile(profile_id: str, **fields: Any) -> dict[str, Any] | None:
         update_vals.append(None)
 
     for col in (
-        "name", "browser_engine", "device_profile", "fingerprint_seed", "proxy", "proxy_connection_mode", "relay_id", "proxy_id", "timezone", "locale", "platform",
+        "name", "browser_engine", "kernel_version", "device_profile", "fingerprint_seed", "proxy", "proxy_connection_mode", "relay_id", "proxy_id", "timezone", "locale", "platform",
         "user_agent", "screen_width", "screen_height", "gpu_vendor", "gpu_renderer",
         "hardware_concurrency", "device_memory", "humanize", "human_preset", "headless", "geoip",
         "clipboard_sync", "auto_launch", "color_scheme", "group_name", "account_platform", "cookies_json",
@@ -983,6 +1012,16 @@ def get_cookie_vault(profile_id: str) -> str | None:
 def clear_cookie_vault(profile_id: str) -> None:
     """Delete any autosaved cookie vault snapshot when resetting or purging."""
     delete_setting(_cookie_vault_key(profile_id))
+
+
+def set_profile_kernel_version(profile_id: str, kernel_version: str | None) -> None:
+    """Record the CloakBrowser kernel version a profile is bound to."""
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE profiles SET kernel_version = ?, updated_at = ? WHERE id = ?",
+            (kernel_version, _now(), profile_id),
+        )
+        conn.commit()
 
 
 def release_profile_bindings(profile_id: str, action: str) -> tuple[int, int]:

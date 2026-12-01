@@ -59,7 +59,11 @@ from . import kernel
 from . import linkability
 from . import secrets_crypto
 from .browser_manager import BrowserLaunchError, BrowserManager, CookiePullError, _normalize_proxy, _validate_proxy
-from .cloak_runtime import get_effective_chromium_version
+from .cloak_runtime import (
+    get_effective_chromium_version,
+    read_profile_last_version,
+    resolve_cached_kernel_binary,
+)
 from . import desktop_app, profile_reset, seed_device, self_update, site_checks
 from . import behavior_traces, llm_client, mailbox, sentence_profile, warmup, warmup_script
 from .behavior_traces import BehaviorRecorder
@@ -478,7 +482,7 @@ async def lifespan(app: FastAPI):
     browser_mgr.vnc.validate_available()
     db.init_db()
     _settle_last_update()
-    if kernel.has_saved_settings(db.get_setting) or kernel.ENV_AUTO_UPDATE not in os.environ:
+    if kernel.has_saved_settings(db.get_setting):
         kernel.apply_settings(kernel.read_settings(db.get_setting))
     try:
         backups.snapshot_database(db.DATA_DIR)
@@ -638,7 +642,12 @@ def _profile_response(profile: dict) -> ProfileResponse:
         platform=profile.get("platform"),
         engine=browser_mgr._browser_engine(profile),
     ):
-        device = seed_device.load(db.get_setting, get_effective_chromium_version(), profile.get("fingerprint_seed")) or {}
+        bound_ver = (profile.get("kernel_version") or "").strip() or read_profile_last_version(
+            profile.get("user_data_dir")
+        )
+        resolved_ver = resolve_cached_kernel_binary(bound_ver)[1] if bound_ver else None
+        seed_ver = resolved_ver or bound_ver or get_effective_chromium_version()
+        device = seed_device.load(db.get_setting, seed_ver, profile.get("fingerprint_seed")) or {}
         payload["seed_device"] = {
             "applies": True,
             "model": device.get("model"),

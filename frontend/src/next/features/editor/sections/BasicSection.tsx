@@ -17,13 +17,14 @@ function message(error: unknown) {
 export const BasicSection = forwardRef<HTMLInputElement, {
   editor: Editor;
   profileId: string | null;
+  kernelVersion?: string | null;
   groups: ProfileGroup[];
   hostOS: HostOS | null;
   nameError: string | null;
   onNameChange: () => void;
   /** The Apple device the kernel builds from this seed, once a launch has seen it. */
   seedDeviceLabel?: string | null;
-}>(function BasicSection({ editor, profileId, groups, hostOS, nameError, onNameChange, seedDeviceLabel }, nameRef) {
+}>(function BasicSection({ editor, profileId, kernelVersion, groups, hostOS, nameError, onNameChange, seedDeviceLabel }, nameRef) {
   const { form, set } = editor;
   const engine = normalizeFormEngine(form.browser_engine);
   const platform = getDevicePlatformForHost(hostOS);
@@ -102,7 +103,9 @@ export const BasicSection = forwardRef<HTMLInputElement, {
                   ? "日常启动始终不打开外部 CDP。系统 Chrome 会使用语言参数和进程时区，但能否完整生效由本机 Chrome 决定，启动自检会如实报告。"
                   : ios
                     ? "仅在 Chromium 内核上模拟 iPhone 外观，深度检测能识别出 Chrome 引擎；严风控平台建议选「苹果原生 WebKit」。"
-                    : "日常启动直接运行 CloakBrowser 二进制，不打开外部 CDP；语言和时区由底层参数统一应用到主页面、iframe 与 Worker。"}
+                    : kernelVersion
+                      ? `当前环境已固定绑定内核 ${kernelVersion}（新建环境跟最新内核，老环境始终保持原内核，保护已登录 Cookie 与指纹不变）。`
+                      : "日常启动直接运行 CloakBrowser 二进制，不打开外部 CDP；首次打开后会自动固定当前内核版本，后续更新内核不会影响老环境。"}
             </Hint>
           }
         >

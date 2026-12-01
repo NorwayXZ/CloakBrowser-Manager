@@ -42,7 +42,13 @@ from .fingerprint_options import (
 from . import chrome_versions, ios_persona, seed_device, webkit_ios
 from .host_display import primary_screen_size, primary_visible_frame
 from .fingerprint_report import DEFAULT_NETWORK_PROBE_URL, analyze_fingerprint, run_fingerprint_probe
-from .cloak_runtime import get_effective_chromium_version
+from .cloak_runtime import (
+    _cached_binary_version,
+    _version_core,
+    get_effective_chromium_version,
+    read_profile_last_version,
+    resolve_cached_kernel_binary,
+)
 from .proxy_geo import fetch_proxy_geo
 from .proxy_probe import probe_proxy
 from .database import validate_profile_route
@@ -1124,6 +1130,8 @@ def _launch_cloakbrowser_manual_process(
     timezone: str | None = None,
     env: dict[str, str] | None = None,
     start_urls: list[str] | None = None,
+    binary_path: str | os.PathLike[str] | None = None,
+    kernel_version: str | None = None,
     **_: Any,
 ) -> subprocess.Popen[Any]:
     """Launch the patched CloakBrowser binary without Playwright or CDP.
@@ -1137,7 +1145,7 @@ def _launch_cloakbrowser_manual_process(
     from cloakbrowser.download import ensure_binary
     from cloakbrowser.license import build_launch_env, mint_denial_file, resolve_license_key
 
-    browser_path = Path(ensure_binary())
+    browser_path = Path(binary_path) if binary_path else Path(ensure_binary())
     if not browser_path.exists():
         raise RuntimeError(f"CloakBrowser binary was not found: {browser_path}")
 
@@ -1163,9 +1171,13 @@ def _launch_cloakbrowser_manual_process(
             _append_chrome_arg_once(extra_args, "--window-size", f"{width},{height}")
 
     if sys.platform == "darwin":
-        from cloakbrowser.config import binary_supports_maximized_window
+        if kernel_version:
+            major = _kernel_major(kernel_version)
+            start_maximized = bool(major and major >= 148) and not headless
+        else:
+            from cloakbrowser.config import binary_supports_maximized_window
 
-        start_maximized = binary_supports_maximized_window() and not headless
+            start_maximized = binary_supports_maximized_window() and not headless
     else:
         start_maximized = False
 
@@ -1198,6 +1210,7 @@ def _launch_cloakbrowser_manual_process(
             [os.fspath(browser_path), *chrome_args],
             **_chrome_popen_kwargs(launch_env),
         )
+        process._cloak_binary_path = browser_path  # type: ignore[attr-defined]
         if sys.platform == "darwin" and locale:
             # Cocoa reads per-app language defaults during early startup. Keep
             # them in place until the browser process has initialized them.
@@ -1393,6 +1406,8 @@ async def _launch_cloakbrowser_persistent_context_async(
     env: dict[str, str] | None = None,
     humanize: bool = False,
     human_preset: str = "default",
+    binary_path: str | os.PathLike[str] | None = None,
+    kernel_version: str | None = None,
     **_: Any,
 ) -> Any:
     """Launch CloakBrowser directly, then attach CDP for explicit debug mode."""
@@ -1417,6 +1432,8 @@ async def _launch_cloakbrowser_persistent_context_async(
             locale=locale,
             timezone=timezone,
             env=env,
+            binary_path=binary_path,
+            kernel_version=kernel_version,
         )
         browser = await _connect_over_cdp_when_ready(pw, cdp_port, process)
         if not browser.contexts:
@@ -2399,6 +2416,7 @@ class RunningProfile:
     language_watch_task: asyncio.Task | None = None
     # True when this instance runs headless (automation launches force it).
     headless: bool = False
+    kernel_version: str | None = None
 
 
 class BrowserManager:
@@ -2480,6 +2498,30 @@ class BrowserManager:
                 }
         return followed
 
+    def _resolve_profile_kernel(
+        self,
+        profile: dict[str, Any],
+    ) -> tuple[Path | None, str | None, str]:
+        """Resolve (cached_binary_path, bound_version, effective_version) for CloakBrowser.
+
+        Existing profiles stay pinned to the kernel they were created/opened with
+        (stored ``kernel_version`` or Chromium's ``Last Version`` file), while
+        new profiles with neither use the newest active kernel and bind to it on
+        first launch.
+        """
+        bound = (profile.get("kernel_version") or "").strip() or read_profile_last_version(
+            profile.get("user_data_dir")
+        )
+        if bound:
+            exe, resolved = resolve_cached_kernel_binary(bound)
+            if exe is not None and resolved:
+                return exe, resolved, resolved
+        try:
+            active = get_effective_chromium_version()
+        except (ImportError, AttributeError):
+            active = ""
+        return None, None, active
+
     def preflight(self, profile: dict[str, Any], launch_mode: str = "manual") -> dict[str, Any]:
         """Check compatibility before a process is started.
 
@@ -2555,10 +2597,8 @@ class BrowserManager:
                 })
             if engine == "cloakbrowser":
                 ua_major = re.search(r"(?:Chrome|Chromium)/(\d+)", ua)
-                try:
-                    binary_major = get_effective_chromium_version().split(".", 1)[0]
-                except (ImportError, AttributeError):
-                    binary_major = ""
+                _, _, eff_ver = self._resolve_profile_kernel(profile)
+                binary_major = (eff_ver or "").split(".", 1)[0]
                 if ua_major and binary_major and ua_major.group(1) != binary_major:
                     issues.append({
                         "severity": "error", "code": "ua_binary_version_mismatch",
@@ -2566,11 +2606,8 @@ class BrowserManager:
                     })
 
         if engine == "cloakbrowser":
-            try:
-                kernel_version = get_effective_chromium_version()
-            except (ImportError, AttributeError):
-                kernel_version = None
-            too_new = unsupported_option_labels(profile, kernel_version)
+            _, _, kernel_version = self._resolve_profile_kernel(profile)
+            too_new = unsupported_option_labels(profile, kernel_version or None)
             if too_new:
                 issues.append({
                     "severity": "warning", "code": "fingerprint_option_needs_newer_kernel",
@@ -2978,6 +3015,14 @@ class BrowserManager:
             if browser_engine != "webkit":
                 _sync_geolocation_permission(user_data_dir, block=geo_mode == "block")
 
+            profile_binary_path: Path | None = None
+            profile_kernel_version: str | None = None
+            effective_kernel_ver = ""
+            if browser_engine == "cloakbrowser":
+                profile_binary_path, profile_kernel_version, effective_kernel_ver = (
+                    self._resolve_profile_kernel(profile)
+                )
+
             if browser_engine == "webkit":
                 extra_args = []
             elif browser_engine == "system_chrome":
@@ -2995,8 +3040,12 @@ class BrowserManager:
                     extra_args.append(webrtc_arg)
                 if SESSION_RESTORE_ARG not in extra_args:
                     extra_args.append(SESSION_RESTORE_ARG)
-                extra_args += await self._license_route_args(browser_proxy, user_launch_args)
-                extra_args += await self._brand_version_args(profile, user_launch_args)
+                extra_args += await self._license_route_args(
+                    browser_proxy, user_launch_args, kernel_version=effective_kernel_ver or None
+                )
+                extra_args += await self._brand_version_args(
+                    profile, user_launch_args, kernel_version=effective_kernel_ver or None
+                )
             extra_args += user_launch_args
 
             launch_env = _build_locale_timezone_env(
@@ -3118,9 +3167,14 @@ class BrowserManager:
                     if use_manual_system_chrome
                     else _launch_cloakbrowser_manual_process
                 )
+                manual_extra: dict[str, Any] = {}
+                if use_manual_cloakbrowser and profile_binary_path is not None:
+                    manual_extra["binary_path"] = profile_binary_path
+                    manual_extra["kernel_version"] = profile_kernel_version
                 browser_process = manual_launcher(
                     **launch_options,
                     start_urls=manual_start_urls,
+                    **manual_extra,
                 )
                 if use_manual_cloakbrowser:
                     await self._wait_for_manual_start(browser_process, user_data_dir)
@@ -3145,7 +3199,32 @@ class BrowserManager:
                             launcher = _launch_cloakbrowser_persistent_context_async
                         else:
                             launcher = launch_persistent_context_async
-                        context = await launcher(**launch_options)
+                        if (
+                            browser_engine == "cloakbrowser"
+                            and profile_binary_path is not None
+                            and launcher is _launch_cloakbrowser_persistent_context_async
+                        ):
+                            context = await launcher(
+                                **launch_options,
+                                binary_path=profile_binary_path,
+                                kernel_version=profile_kernel_version,
+                            )
+                        elif (
+                            browser_engine == "cloakbrowser"
+                            and profile_binary_path is not None
+                            and launcher is launch_persistent_context_async
+                        ):
+                            prev_override = os.environ.get("CLOAKBROWSER_BINARY_PATH")
+                            os.environ["CLOAKBROWSER_BINARY_PATH"] = os.fspath(profile_binary_path)
+                            try:
+                                context = await launcher(**launch_options)
+                            finally:
+                                if prev_override is None:
+                                    os.environ.pop("CLOAKBROWSER_BINARY_PATH", None)
+                                else:
+                                    os.environ["CLOAKBROWSER_BINARY_PATH"] = prev_override
+                        else:
+                            context = await launcher(**launch_options)
                         await self._wait_for_cdp(cdp_port)
                         break
                     except (asyncio.CancelledError, BrowserLaunchError):
@@ -3249,6 +3328,25 @@ class BrowserManager:
                         logger.debug("Cookie vault restore skipped for %s: %s", profile_id, exc)
                 browser_process = getattr(context, "_cloak_browser_process", None)
 
+            launched_kernel_ver: str | None = None
+            if browser_engine == "cloakbrowser":
+                launched_bin = getattr(browser_process, "_cloak_binary_path", None)
+                launched_kernel_ver = (
+                    profile_kernel_version
+                    or (_version_core(_cached_binary_version(launched_bin)) if isinstance(launched_bin, Path) else None)
+                    or _version_core(effective_kernel_ver)
+                )
+                stored_kv = (profile.get("kernel_version") or "").strip()
+                if launched_kernel_ver and re.match(r"^\d+(?:\.\d+){1,4}$", launched_kernel_ver) and stored_kv != launched_kernel_ver:
+                    if not stored_kv:
+                        try:
+                            from . import database as db
+
+                            db.set_profile_kernel_version(profile_id, launched_kernel_ver)
+                            profile["kernel_version"] = launched_kernel_ver
+                        except Exception as exc:
+                            logger.debug("Could not persist initial kernel_version for %s: %s", profile_id, exc)
+
             running = RunningProfile(
                 profile_id=profile_id,
                 context=context,
@@ -3266,6 +3364,7 @@ class BrowserManager:
                 browser_process=browser_process,
                 screen=(int(profile.get("screen_width") or 0), int(profile.get("screen_height") or 0)),
                 headless=effective_headless,
+                kernel_version=launched_kernel_ver,
             )
             if context is not None:
                 context.on(
@@ -3365,13 +3464,16 @@ class BrowserManager:
         self,
         browser_proxy: str | None,
         user_launch_args: list[str],
+        *,
+        kernel_version: str | None = None,
     ) -> list[str]:
         """``--license-through-proxy`` when a proxied Pro launch cannot reach
         cloakbrowser.dev directly; the proxy was just checked by the geo
         lookup, so the license check goes the way that works."""
         if not browser_proxy or _has_chrome_arg(user_launch_args, LICENSE_THROUGH_PROXY_ARG):
             return []
-        major = _kernel_major(get_effective_chromium_version())
+        ver = kernel_version if kernel_version is not None else get_effective_chromium_version()
+        major = _kernel_major(ver)
         if major is None or major < LICENSE_THROUGH_PROXY_MIN_MAJOR:
             return []
         try:
@@ -3399,6 +3501,8 @@ class BrowserManager:
         self,
         profile: dict[str, Any],
         user_launch_args: list[str],
+        *,
+        kernel_version: str | None = None,
     ) -> list[str]:
         """Report the current stable patch of the kernel's Chrome major.
 
@@ -3410,8 +3514,8 @@ class BrowserManager:
             return []
         if _has_chrome_arg(user_launch_args, "--fingerprint-brand-version"):
             return []
-        kernel_version = get_effective_chromium_version()
-        if not re.match(r"^\d+\.\d+\.\d+\.\d+", kernel_version or ""):
+        resolved_kv = kernel_version if kernel_version is not None else get_effective_chromium_version()
+        if not re.match(r"^\d+\.\d+\.\d+\.\d+", resolved_kv or ""):
             return []  # unknown kernel version: nothing to align
         from . import database as db
 
@@ -3422,7 +3526,7 @@ class BrowserManager:
             )
         except Exception:
             return []
-        target = chrome_versions.aligned_patch(kernel_version, versions)
+        target = chrome_versions.aligned_patch(resolved_kv, versions)
         if target is None:
             return []
         args = [f"--fingerprint-brand-version={target}"]
@@ -3948,7 +4052,8 @@ class BrowserManager:
                 try:
                     from . import database as db
 
-                    seed_device.save(db.set_setting, get_effective_chromium_version(), profile.get("fingerprint_seed"), device)
+                    seed_kv = running.kernel_version or self._resolve_profile_kernel(profile)[2]
+                    seed_device.save(db.set_setting, seed_kv, profile.get("fingerprint_seed"), device)
                 except Exception as exc:
                     logger.debug("Could not store the seed device for %s: %s", profile_id, exc)
         return report

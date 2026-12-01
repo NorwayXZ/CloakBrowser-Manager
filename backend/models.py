@@ -115,6 +115,7 @@ class FingerprintOptions(BaseModel):
 class ProfileCreate(BaseModel):
     name: str
     browser_engine: BrowserEngine = "auto"
+    kernel_version: str | None = Field(default=None, max_length=64)
     device_profile: str | None = None
     fingerprint_seed: int | None = None  # random if not set
     proxy: str | None = None  # "http://user:pass@host:port" or null
@@ -157,6 +158,7 @@ class ProfileCreate(BaseModel):
 class ProfileUpdate(BaseModel):
     name: str | None = None
     browser_engine: BrowserEngine | None = None
+    kernel_version: str | None = Field(default=None, max_length=64)
     device_profile: str | None = Field(default=None)
     fingerprint_seed: int | None = None
     proxy: str | None = Field(default=None)
@@ -210,6 +212,7 @@ class ProfileResponse(BaseModel):
     id: str
     name: str
     browser_engine: str | None = None
+    kernel_version: str | None = None
     device_profile: str | None = None
     fingerprint_seed: int
     proxy: str | None = None
@@ -718,7 +721,7 @@ class KernelLicenseKeyRequest(BaseModel):
 
 
 class KernelSettingsModel(BaseModel):
-    auto_update: bool = False
+    auto_update: bool = True
     release_channel: Literal["stable", "preview"] = "stable"
     pinned_version: str | None = None
 
@@ -823,6 +826,7 @@ class InstalledKernelResponse(BaseModel):
     pro: bool
     size_bytes: int
     in_use: bool
+    profiles_count: int = 0
 
 
 class KernelOverviewResponse(BaseModel):
