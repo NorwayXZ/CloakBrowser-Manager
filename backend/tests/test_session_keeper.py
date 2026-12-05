@@ -33,9 +33,11 @@ def test_extension_is_invisible_to_pages_and_offline(tmp_path: Path):
     assert set(manifest["permissions"]) == {"tabs", "storage"}
     for key in ("host_permissions", "content_scripts", "web_accessible_resources"):
         assert key not in manifest
+    runtime_cfg = json.loads((ext / "runtime_config.json").read_text(encoding="utf-8"))
+    assert runtime_cfg == {"managerOrigin": "http://127.0.0.1:18080"}
     worker = (ext / "service_worker.js").read_text(encoding="utf-8")
-    assert "fetch(" not in worker
-    assert '"managerOrigin":"http://127.0.0.1:18080"' in worker
+    assert "18080" not in worker
+    assert 'chrome.runtime.getURL("runtime_config.json")' in worker
 
 
 def test_extension_makes_google_the_default_search(tmp_path: Path):

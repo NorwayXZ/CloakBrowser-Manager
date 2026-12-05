@@ -296,6 +296,8 @@ class ProfileResponse(BaseModel):
     # seed, as seen in the profile's own report ({"applies": true, "model":
     # null…} until it has been opened once); null where it does not apply.
     seed_device: dict | None = None
+    google_account_count: int = 0
+    has_google_session_binding: bool = False
 
 
 class LaunchResponse(BaseModel):
@@ -319,11 +321,15 @@ class SwitchProxyRequest(BaseModel):
     proxy_id: str | None = None
     proxy_connection_mode: Literal["direct", "relay"] = "direct"
     relay_id: str | None = None
+    reset_identity: bool = False
 
 
 class SwitchProxyResponse(BaseModel):
     ok: bool = True
     applied_live: bool = False
+    relaunched: bool = False
+    was_reset: bool = False
+    region_changed: bool = False
     requires_restart: bool = False
     proxy_geo: dict | None = None
     profile: ProfileResponse

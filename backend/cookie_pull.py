@@ -54,6 +54,7 @@ class CookiePullChannel:
     def __init__(self) -> None:
         self._tokens: dict[str, str] = {}
         self._pending: dict[str, _PendingPull] = {}
+        self._bootstraps: dict[str, dict[str, Any]] = {}
 
     # -- tokens -------------------------------------------------------------
 
@@ -61,6 +62,7 @@ class CookiePullChannel:
         """Fresh token for a profile being launched; replaces any old one."""
         token = secrets.token_urlsafe(32)
         self._tokens[profile_id] = token
+        self._bootstraps.pop(profile_id, None)
         return token
 
     def has_token(self, profile_id: str) -> bool:
@@ -74,9 +76,32 @@ class CookiePullChannel:
         """Verify that ``token`` matches the active launch token of ``profile_id``."""
         return self._token_valid(profile_id, token)
 
+    def set_bootstrap(
+        self,
+        profile_id: str,
+        *,
+        cookies_payload: dict[str, Any] | None = None,
+        vault_cookies: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Stage one-time startup cookies in memory so nothing plaintext hits disk."""
+        self._bootstraps[profile_id] = {
+            "cookies_payload": cookies_payload,
+            "vault_cookies": list(vault_cookies or []),
+        }
+
+    def consume_bootstrap(self, profile_id: str, token: str | None) -> dict[str, Any] | None:
+        """Verify ``token`` and pop the staged startup cookie payload once."""
+        if not self._token_valid(profile_id, token):
+            return None
+        payload = self._bootstraps.pop(profile_id, None)
+        if payload is None:
+            return {"cookies_payload": None, "vault_cookies": []}
+        return payload
+
     def drop(self, profile_id: str) -> None:
         """Forget a profile's token and fail any pull still waiting on it."""
         self._tokens.pop(profile_id, None)
+        self._bootstraps.pop(profile_id, None)
         pending = self._pending.pop(profile_id, None)
         if pending is not None and not pending.event.is_set():
             pending.error = "浏览器已关闭"

@@ -4,11 +4,12 @@
  * the current panel; launches then run one after another so license seats and
  * CPU are not hit all at once.
  */
+import { useQueryClient } from "@tanstack/react-query";
 import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router";
 import { log } from "../../shared/log/logger";
 import { useToast } from "../../ui";
-import { profilesApi, useInvalidateProfiles } from "./api";
+import { profileKeys, profilesApi, useInvalidateProfiles } from "./api";
 import { isRunning } from "./format";
 import { PreflightDialog, type PreflightEntry } from "./PreflightDialog";
 import type { LaunchMode, Profile } from "./types";
@@ -30,6 +31,7 @@ function message(error: unknown) {
 export function LaunchProvider({ children }: { children: ReactNode }) {
   const toast = useToast();
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const invalidate = useInvalidateProfiles();
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set());
   const [pending, setPending] = useState<{ entries: PreflightEntry[]; mode: LaunchMode } | null>(null);
@@ -41,6 +43,14 @@ export function LaunchProvider({ children }: { children: ReactNode }) {
       return next;
     });
   }, []);
+
+  const getRunningCloakOthers = useCallback(
+    (excludeIds: ReadonlySet<string>): Profile[] => {
+      const list = queryClient.getQueryData<Profile[]>(profileKeys.list) ?? [];
+      return list.filter((profile) => isRunning(profile) && !excludeIds.has(profile.id) && profile.browser_engine === "cloakbrowser");
+    },
+    [queryClient],
+  );
 
   const launch = useCallback(
     async (profiles: Profile[], mode: LaunchMode) => {
@@ -66,11 +76,34 @@ export function LaunchProvider({ children }: { children: ReactNode }) {
 
   const cancel = () => setPending(null);
 
-  const confirm = async () => {
+  const confirm = async (relayTargets: Profile[] = []) => {
     if (!pending || pending.entries.some((entry) => !entry.result.can_launch)) return;
     const { entries, mode } = pending;
+    const targetIds = new Set(entries.map((entry) => entry.profile.id));
     setPending(null);
-    mark(entries.map((entry) => entry.profile.id), true);
+    mark(
+      [...relayTargets.map((item) => item.id), ...entries.map((entry) => entry.profile.id)],
+      true,
+    );
+    for (const runningProfile of relayTargets) {
+      try {
+        await profilesApi.stop(runningProfile.id);
+      } catch (error) {
+        mark(
+          [...relayTargets.map((item) => item.id), ...entries.map((entry) => entry.profile.id)],
+          false,
+        );
+        await invalidate();
+        toast.show({
+          tone: "error",
+          title: `没能先关闭「${runningProfile.name}」`,
+          description: message(error),
+        });
+        return;
+      } finally {
+        mark([runningProfile.id], false);
+      }
+    }
     let opened = 0;
     for (const { profile } of entries) {
       try {
@@ -80,11 +113,26 @@ export function LaunchProvider({ children }: { children: ReactNode }) {
         await invalidate();
         if (entries.length === 1) {
           if (result.viewer_mode === "vnc") navigate(`/profiles/${profile.id}/viewer`);
-          else toast.show({ tone: "success", title: `已打开「${profile.name}」`, description: mode === "debug" ? "调试模式，已开启 Manager CDP。" : "请在弹出的浏览器窗口里使用。" });
+          else {
+            const description =
+              relayTargets.length > 0
+                ? `已先关闭${relayTargets.map((r) => `「${r.name}」`).join("、")}释放并发座位，请在弹出的新窗口里使用。`
+                : mode === "debug"
+                  ? "调试模式，已开启 Manager CDP。"
+                  : "请在弹出的浏览器窗口里使用。";
+            toast.show({ tone: "success", title: `已打开「${profile.name}」`, description });
+          }
         }
       } catch (error) {
         log.warn(`启动失败：${profile.name}`, { action: "profile.launch", detail: error });
-        toast.show({ tone: "error", title: `「${profile.name}」没能打开`, description: message(error) });
+        const errText = message(error);
+        const others = getRunningCloakOthers(targetIds);
+        const isConcurrency = errText.includes("授权并发已满") || errText.includes("并发");
+        const description =
+          isConcurrency && others.length > 0
+            ? `${errText} —— 当前${others.map((r) => `「${r.name}」`).join("、")}正在运行，请先关闭运行中的窗口，或重新点击打开并使用「接力打开」自动关旧开新。`
+            : errText;
+        toast.show({ tone: "error", title: `「${profile.name}」没能打开`, description });
       } finally {
         mark([profile.id], false);
         void invalidate();
@@ -117,10 +165,26 @@ export function LaunchProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo(() => ({ launch, stop, busy }), [launch, stop, busy]);
 
+  const runningConflict = pending
+    ? pending.entries.some(
+        (entry) => entry.result.browser_engine === "cloakbrowser" || entry.profile.browser_engine === "cloakbrowser",
+      )
+      ? getRunningCloakOthers(new Set(pending.entries.map((entry) => entry.profile.id)))
+      : []
+    : [];
+
   return (
     <LaunchCtx.Provider value={value}>
       {children}
-      {pending && <PreflightDialog entries={pending.entries} onCancel={cancel} onConfirm={() => void confirm()} />}
+      {pending && (
+        <PreflightDialog
+          entries={pending.entries}
+          runningConflict={runningConflict}
+          onCancel={cancel}
+          onConfirm={() => void confirm()}
+          onRelayConfirm={runningConflict.length > 0 ? () => void confirm(runningConflict) : undefined}
+        />
+      )}
     </LaunchCtx.Provider>
   );
 }

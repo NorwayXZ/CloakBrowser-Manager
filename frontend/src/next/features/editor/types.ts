@@ -103,6 +103,8 @@ export interface ProxyTestResult {
   elapsed_ms?: number | null;
   handshake_ms?: number | null;
   ip_quality?: IpQuality | null;
+  rotating_ip?: boolean;
+  exit_ips?: string[];
 }
 
 export interface CookieMergeResult {

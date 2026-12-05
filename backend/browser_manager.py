@@ -40,7 +40,9 @@ from .fingerprint_options import (
     webrtc_ip_arg,
 )
 from . import chrome_versions, ios_persona, seed_device, webkit_ios
+from .google_isolation import has_persistent_cookies_on_disk, inspect_google_cookies
 from .host_display import primary_screen_size, primary_visible_frame
+from .linkability import parse_proxy_endpoint
 from .fingerprint_report import DEFAULT_NETWORK_PROBE_URL, analyze_fingerprint, run_fingerprint_probe
 from .cloak_runtime import (
     _cached_binary_version,
@@ -507,47 +509,95 @@ def _parse_profile_cookies(
     return cookies
 
 
-def _sync_cookie_import_extension(
-    user_data_dir: Path,
-    raw: str | None,
-    *,
-    pull_config: dict[str, Any] | None = None,
-    vault_raw: str | None = None,
-) -> Path | None:
-    """Create the profile-local MV3 extension for no-CDP cookie handling.
+_PLAYWRIGHT_SAMESITE_MAP = {
+    "strict": "Strict",
+    "lax": "Lax",
+    "none": "None",
+    "no_restriction": "None",
+}
 
-    Three jobs:
-    1. Import the profile's saved Cookie JSON once (payload hash guards repeats).
-    2. Answer cookie pull-backs from the Manager over localhost with the
-       per-launch token.
-    3. Continuously back up persistent cookies into the Manager's encrypted
-       Cookie Vault and automatically restore them if Chromium's OS-encrypted
-       Cookies SQLite store ever wakes up empty (e.g. after a major kernel swap).
+
+def _cookies_for_playwright(raw: str | None) -> list[dict[str, Any]]:
+    """Format stored/vault cookies for Playwright ``context.add_cookies``.
+
+    Host-only cookies and ``__Host-`` cookies (RFC 6265bis) MUST be passed with
+    ``url=https://<host><path>`` and WITHOUT a ``domain`` key so Chromium does
+    not reject ``__Host-GAPS`` / ``__Host-1PLSID`` or widen host-only scope.
     """
-    extension_dir = user_data_dir / COOKIE_IMPORTER_DIRNAME
-    cookies = _parse_profile_cookies(raw, preserve_host_only=True)
-    vault_cookies = _parse_profile_cookies(vault_raw, preserve_host_only=True)
-    if not cookies and not vault_cookies and pull_config is None:
-        shutil.rmtree(extension_dir, ignore_errors=True)
-        return None
+    parsed = _parse_profile_cookies(raw, preserve_host_only=True)
+    result: list[dict[str, Any]] = []
+    for item in parsed:
+        name = str(item.get("name") or "")
+        value = str(item.get("value") or "")
+        raw_domain = str(item.get("domain") or "").strip()
+        host = raw_domain.lstrip(".")
+        if not name or not host:
+            continue
+        is_host_prefix = name.startswith("__Host-")
+        is_secure_prefix = is_host_prefix or name.startswith("__Secure-")
+        is_host_only = bool(item.get("hostOnly")) or is_host_prefix
+        raw_path = str(item.get("path") or "/")
+        path = "/" if is_host_prefix else (raw_path if raw_path.startswith("/") else f"/{raw_path}")
 
-    extension_dir.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(cookies, ensure_ascii=False, separators=(",", ":"))
-    payload_hash = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
-    payload = {"hash": payload_hash, "cookies": cookies}
-    manifest = {
-        "manifest_version": 3,
-        "name": "CloakBrowser Cookie Importer",
-        "version": "2.0.0",
-        "description": "Imports this profile's saved Cookie JSON and keeps an encrypted login-cookie vault across kernel updates.",
-        "permissions": ["cookies", "storage", "alarms"],
-        "host_permissions": ["<all_urls>"],
-        "background": {"service_worker": "service_worker.js"},
-    }
-    worker_template = r"""
-const COOKIE_PAYLOAD = __COOKIE_PAYLOAD__;
-const VAULT_COOKIES = __VAULT_COOKIES__;
+        entry: dict[str, Any] = {
+            "name": name,
+            "value": value,
+        }
+        if is_host_only:
+            entry["url"] = f"https://{host}{path}"
+        else:
+            entry["domain"] = raw_domain
+            entry["path"] = path
+
+        samesite_raw = str(item.get("sameSite") or "").strip().lower().replace("-", "_")
+        samesite = _PLAYWRIGHT_SAMESITE_MAP.get(samesite_raw)
+        if samesite:
+            entry["sameSite"] = samesite
+
+        if is_secure_prefix or samesite == "None":
+            entry["secure"] = True
+        elif "secure" in item:
+            entry["secure"] = bool(item.get("secure"))
+
+        if "httpOnly" in item:
+            entry["httpOnly"] = bool(item.get("httpOnly"))
+
+        if not item.get("session"):
+            exp = item.get("expires")
+            if isinstance(exp, (int, float)) and float(exp) > 0:
+                entry["expires"] = float(exp)
+
+        result.append(entry)
+    return result
+
+
+COOKIE_IMPORTER_WORKER_JS = r"""
+const PULL_POLL_MS = 4000;
+const AUTOSAVE_DEBOUNCE_MS = 8000;
+const EXPLICIT_CLEAR_DEBOUNCE_MS = 400;
+
+let runtimeConfig = null;
 let startupReady = false;
+let pullInFlight = false;
+let autosaveTimer = null;
+let explicitClearTimer = null;
+let autosaveDisabled = false;
+let listenersAttached = false;
+
+const loadRuntimeConfig = async () => {
+  try {
+    const resp = await fetch(chrome.runtime.getURL("runtime_config.json"), { cache: "no-store" });
+    if (!resp || !resp.ok) return runtimeConfig;
+    const cfg = await resp.json();
+    if (cfg && cfg.apiBase && cfg.profileId && cfg.token) {
+      if (runtimeConfig && runtimeConfig.token !== cfg.token) {
+        autosaveDisabled = false;
+      }
+      runtimeConfig = cfg;
+    }
+  } catch (_) {}
+  return runtimeConfig;
+};
 
 const normalizeSameSite = (value) => {
   const normalized = String(value || "").toLowerCase().replaceAll("-", "_");
@@ -562,17 +612,22 @@ const normalizeSameSite = (value) => {
 const cookieDetails = (cookie) => {
   const domain = String(cookie.domain || "").trim();
   const host = domain.replace(/^\./, "");
-  if (!host || !cookie.name) return null;
-  const path = String(cookie.path || "/");
+  const name = String(cookie.name || "");
+  if (!host || !name) return null;
+  const isHostPrefix = name.startsWith("__Host-");
+  const isHostOnly = Boolean(cookie.hostOnly) || isHostPrefix;
+  const rawPath = String(cookie.path || "/");
+  const path = isHostPrefix ? "/" : (rawPath.startsWith("/") ? rawPath : "/");
+  const secure = Boolean(cookie.secure) || isHostPrefix || name.startsWith("__Secure-");
   const details = {
-    url: `${cookie.secure ? "https" : "http"}://${host}${path.startsWith("/") ? path : "/"}`,
-    name: String(cookie.name),
+    url: `${secure ? "https" : "http"}://${host}${path}`,
+    name,
     value: String(cookie.value || ""),
-    path: path.startsWith("/") ? path : "/",
-    secure: Boolean(cookie.secure),
+    path,
+    secure,
     httpOnly: Boolean(cookie.httpOnly),
   };
-  if (!cookie.hostOnly) details.domain = domain;
+  if (!isHostOnly) details.domain = domain;
   const sameSite = normalizeSameSite(cookie.sameSite);
   if (sameSite) details.sameSite = sameSite;
   const expires = Number(cookie.expires ?? cookie.expirationDate);
@@ -580,97 +635,106 @@ const cookieDetails = (cookie) => {
   return details;
 };
 
-let initPromise = null;
-const importCookies = async () => {
-  if (initPromise) return initPromise;
-  initPromise = (async () => {
-    const payload = COOKIE_PAYLOAD;
-    const state = await chrome.storage.local.get("payloadHash");
-    if (state.payloadHash !== payload.hash) {
-      let imported = 0;
-      let failed = 0;
-      for (const cookie of payload.cookies || []) {
-        const details = cookieDetails(cookie);
-        if (!details) { failed += 1; continue; }
-        try {
-          await chrome.cookies.set(details);
-          imported += 1;
-        } catch (_) {
-          failed += 1;
-        }
+const fetchBootstrap = async (cfg) => {
+  if (!cfg) return null;
+  const send = (c) => fetch(
+    `${c.apiBase}/ext/cookie-pull/${encodeURIComponent(c.profileId)}/bootstrap`,
+    {
+      method: "GET",
+      headers: { "X-Profile-Token": c.token },
+      cache: "no-store",
+    },
+  );
+  try {
+    let resp = await send(cfg);
+    if (resp.status === 401 || resp.status === 403) {
+      const refreshed = await loadRuntimeConfig();
+      if (refreshed && refreshed.token !== cfg.token) {
+        resp = await send(refreshed);
       }
-      await chrome.storage.local.set({
-        payloadHash: payload.hash,
-        imported,
-        failed,
-        completedAt: new Date().toISOString(),
-      });
     }
-
-    if (Array.isArray(VAULT_COOKIES) && VAULT_COOKIES.length > 0) {
-      try {
-        const live = await chrome.cookies.getAll({});
-        const livePersistent = live.filter((c) => !c.session);
-        if (livePersistent.length === 0) {
-          const nowSec = Date.now() / 1000;
-          for (const cookie of VAULT_COOKIES) {
-            const exp = Number(cookie.expires ?? cookie.expirationDate);
-            if (Number.isFinite(exp) && exp > 0 && exp <= nowSec) continue;
-            const details = cookieDetails(cookie);
-            if (!details) continue;
-            try { await chrome.cookies.set(details); } catch (_) {}
-          }
-        }
-      } catch (_) {}
-    }
-    startupReady = true;
-  })();
-  return initPromise;
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch (_) {
+    return null;
+  }
 };
 
-chrome.runtime.onInstalled.addListener(() => { void importCookies(); });
-chrome.runtime.onStartup.addListener(() => { void importCookies(); });
-void importCookies();
-
-// --- Cookie pull-back & live vault autosave ---------------------------------
-const PULL_CONFIG = __PULL_CONFIG__;
-const PULL_POLL_MS = 4000;
-const AUTOSAVE_DEBOUNCE_MS = 2500;
-let pullInFlight = false;
-let autosaveTimer = null;
+const postAutosave = async (body) => {
+  if (autosaveDisabled) return;
+  const cfg = runtimeConfig || (await loadRuntimeConfig());
+  if (!cfg) return;
+  const send = (c) => fetch(
+    `${c.apiBase}/ext/cookie-pull/${encodeURIComponent(c.profileId)}/autosave`,
+    {
+      method: "POST",
+      headers: {
+        "X-Profile-Token": c.token,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+    },
+  );
+  try {
+    let resp = await send(cfg);
+    if (resp.status === 401 || resp.status === 403) {
+      const refreshed = await loadRuntimeConfig();
+      if (refreshed && refreshed.token !== cfg.token) {
+        resp = await send(refreshed);
+      }
+      if (resp.status === 401 || resp.status === 403) {
+        autosaveDisabled = true;
+      }
+    }
+  } catch (_) {}
+};
 
 const autosaveVault = async () => {
-  if (!PULL_CONFIG || !startupReady) return;
+  if (autosaveDisabled || !startupReady) return;
+  const cfg = runtimeConfig || (await loadRuntimeConfig());
+  if (!cfg || cfg.portableCookies !== true) return;
   try {
     const all = await chrome.cookies.getAll({});
     const nowSec = Date.now() / 1000;
     const persistent = all.filter((c) => !c.session && Number(c.expirationDate) > nowSec);
     if (persistent.length === 0) return;
-    const base = `${PULL_CONFIG.apiBase}/ext/cookie-pull/${encodeURIComponent(PULL_CONFIG.profileId)}`;
-    await fetch(`${base}/autosave`, {
-      method: "POST",
-      headers: {
-        "X-Profile-Token": PULL_CONFIG.token,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ cookies: persistent }),
-    });
+    await postAutosave({ cookies: persistent });
+  } catch (_) {}
+};
+
+const checkExplicitClear = async () => {
+  if (autosaveDisabled || !startupReady) return;
+  try {
+    const all = await chrome.cookies.getAll({});
+    const nowSec = Date.now() / 1000;
+    const persistent = all.filter((c) => !c.session && Number(c.expirationDate) > nowSec);
+    if (persistent.length === 0) {
+      await postAutosave({ cookies: [], explicit_clear: true });
+    }
   } catch (_) {}
 };
 
 const scheduleAutosave = () => {
-  if (!PULL_CONFIG) return;
+  if (autosaveDisabled || !runtimeConfig || runtimeConfig.portableCookies !== true) return;
   clearTimeout(autosaveTimer);
   autosaveTimer = setTimeout(() => { void autosaveVault(); }, AUTOSAVE_DEBOUNCE_MS);
 };
 
+const scheduleExplicitClearCheck = () => {
+  if (autosaveDisabled) return;
+  clearTimeout(explicitClearTimer);
+  explicitClearTimer = setTimeout(() => { void checkExplicitClear(); }, EXPLICIT_CLEAR_DEBOUNCE_MS);
+};
+
 const checkPullRequest = async () => {
-  if (!PULL_CONFIG || pullInFlight) return;
+  if (pullInFlight) return;
   pullInFlight = true;
   try {
-    const headers = { "X-Profile-Token": PULL_CONFIG.token };
-    const base = `${PULL_CONFIG.apiBase}/ext/cookie-pull/${encodeURIComponent(PULL_CONFIG.profileId)}`;
-    const pendingResponse = await fetch(`${base}/pending`, { headers });
+    const cfg = await loadRuntimeConfig();
+    if (!cfg) return;
+    const headers = { "X-Profile-Token": cfg.token };
+    const base = `${cfg.apiBase}/ext/cookie-pull/${encodeURIComponent(cfg.profileId)}`;
+    const pendingResponse = await fetch(`${base}/pending`, { headers, cache: "no-store" });
     if (!pendingResponse.ok) return;
     const pending = await pendingResponse.json();
     if (!pending || !pending.request_id) return;
@@ -687,32 +751,158 @@ const checkPullRequest = async () => {
   }
 };
 
-if (PULL_CONFIG) {
+const attachRuntimeLoops = () => {
+  if (listenersAttached) return;
+  listenersAttached = true;
+
+  chrome.cookies.onChanged.addListener((changeInfo) => {
+    if (changeInfo && changeInfo.removed && changeInfo.cause === "explicit") {
+      scheduleExplicitClearCheck();
+      return;
+    }
+    scheduleAutosave();
+  });
+
   const schedulePullPoll = () => {
     setTimeout(() => { void checkPullRequest().then(schedulePullPoll); }, PULL_POLL_MS);
   };
-  chrome.cookies.onChanged.addListener(() => { scheduleAutosave(); });
-  setTimeout(() => { void autosaveVault(); }, 6000);
-  // Alarms revive the worker after Chromium puts it to sleep.
+  if (runtimeConfig && runtimeConfig.portableCookies === true) {
+    setTimeout(() => { void autosaveVault(); }, AUTOSAVE_DEBOUNCE_MS);
+  }
   chrome.alarms.create("cookiePullPoll", { periodInMinutes: 0.5 });
   chrome.alarms.onAlarm.addListener(() => { void checkPullRequest(); });
   void checkPullRequest();
   schedulePullPoll();
-}
+};
+
+let initPromise = null;
+const importCookies = async () => {
+  if (initPromise) return initPromise;
+  initPromise = (async () => {
+    const cfg = await loadRuntimeConfig();
+    if (cfg) {
+      const bootstrap = await fetchBootstrap(cfg);
+      const payload = bootstrap && bootstrap.cookies_payload;
+      if (payload && Array.isArray(payload.cookies) && payload.cookies.length > 0) {
+        const state = await chrome.storage.local.get("payloadHash");
+        if (state.payloadHash !== payload.hash) {
+          let imported = 0;
+          let failed = 0;
+          for (const cookie of payload.cookies) {
+            const details = cookieDetails(cookie);
+            if (!details) { failed += 1; continue; }
+            try {
+              await chrome.cookies.set(details);
+              imported += 1;
+            } catch (_) {
+              failed += 1;
+            }
+          }
+          await chrome.storage.local.set({
+            payloadHash: payload.hash,
+            imported,
+            failed,
+            completedAt: new Date().toISOString(),
+          });
+        }
+      }
+
+      const vaultCookies = bootstrap && bootstrap.vault_cookies;
+      if (Array.isArray(vaultCookies) && vaultCookies.length > 0) {
+        try {
+          const live = await chrome.cookies.getAll({});
+          const livePersistent = live.filter((c) => !c.session);
+          if (livePersistent.length === 0) {
+            const nowSec = Date.now() / 1000;
+            for (const cookie of vaultCookies) {
+              const exp = Number(cookie.expires ?? cookie.expirationDate);
+              if (Number.isFinite(exp) && exp > 0 && exp <= nowSec) continue;
+              const details = cookieDetails(cookie);
+              if (!details) continue;
+              try { await chrome.cookies.set(details); } catch (_) {}
+            }
+          }
+        } catch (_) {}
+      }
+      attachRuntimeLoops();
+    }
+    startupReady = true;
+  })();
+  return initPromise;
+};
+
+chrome.runtime.onInstalled.addListener(() => { initPromise = null; void importCookies(); });
+chrome.runtime.onStartup.addListener(() => { initPromise = null; void importCookies(); });
+void importCookies();
 """.strip()
-    worker = worker_template.replace(
-        "__COOKIE_PAYLOAD__",
-        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-    ).replace(
-        "__VAULT_COOKIES__",
-        json.dumps(vault_cookies, ensure_ascii=False, separators=(",", ":")),
-    ).replace(
-        "__PULL_CONFIG__",
-        json.dumps(pull_config, ensure_ascii=False, separators=(",", ":")),
+
+
+def _sync_cookie_import_extension(
+    user_data_dir: Path,
+    raw: str | None,
+    *,
+    pull_config: dict[str, Any] | None = None,
+    vault_raw: str | None = None,
+    portable_cookies: bool = False,
+    cookie_pulls: CookiePullChannel | None = None,
+) -> Path | None:
+    """Create the profile-local MV3 extension for no-CDP cookie handling.
+
+    ``service_worker.js`` is completely static so Chromium's Service Worker
+    ScriptCache can never freeze stale per-launch tokens or cookie payloads.
+    Per-launch connection settings live in ``runtime_config.json`` (no plaintext
+    cookies on disk), while startup cookies and optional vault recovery entries
+    are served once from memory via ``GET /ext/cookie-pull/{id}/bootstrap``.
+    """
+    extension_dir = user_data_dir / COOKIE_IMPORTER_DIRNAME
+    cookies = _parse_profile_cookies(raw, preserve_host_only=True)
+    vault_cookies = _parse_profile_cookies(vault_raw, preserve_host_only=True)
+    if not cookies and not vault_cookies and pull_config is None:
+        shutil.rmtree(extension_dir, ignore_errors=True)
+        return None
+
+    extension_dir.mkdir(parents=True, exist_ok=True)
+    # Remove any legacy plaintext cookie dump from older Manager versions.
+    (extension_dir / "cookies.json").unlink(missing_ok=True)
+
+    serialized = json.dumps(cookies, ensure_ascii=False, separators=(",", ":"))
+    payload_hash = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    payload = {"hash": payload_hash, "cookies": cookies}
+
+    effective_portable = bool(
+        pull_config["portableCookies"]
+        if isinstance(pull_config, dict) and "portableCookies" in pull_config
+        else portable_cookies
     )
+    runtime_config = {
+        "apiBase": pull_config.get("apiBase") if isinstance(pull_config, dict) else None,
+        "profileId": pull_config.get("profileId") if isinstance(pull_config, dict) else None,
+        "token": pull_config.get("token") if isinstance(pull_config, dict) else None,
+        "portableCookies": effective_portable,
+    }
+    if (
+        cookie_pulls is not None
+        and isinstance(pull_config, dict)
+        and pull_config.get("profileId")
+    ):
+        cookie_pulls.set_bootstrap(
+            str(pull_config["profileId"]),
+            cookies_payload=payload if cookies else None,
+            vault_cookies=vault_cookies,
+        )
+
+    manifest = {
+        "manifest_version": 3,
+        "name": "CloakBrowser Cookie Importer",
+        "version": "2.1.0",
+        "description": "Imports this profile's saved Cookie JSON and keeps an encrypted login-cookie vault across kernel updates.",
+        "permissions": ["cookies", "storage", "alarms"],
+        "host_permissions": ["<all_urls>"],
+        "background": {"service_worker": "service_worker.js"},
+    }
     _write_json_file(extension_dir / "manifest.json", manifest)
-    _write_json_file(extension_dir / "cookies.json", payload)
-    (extension_dir / "service_worker.js").write_text(worker, encoding="utf-8")
+    _write_json_file(extension_dir / "runtime_config.json", runtime_config)
+    (extension_dir / "service_worker.js").write_text(COOKIE_IMPORTER_WORKER_JS, encoding="utf-8")
     return extension_dir
 
 
@@ -2714,6 +2904,55 @@ class BrowserManager:
                 "message": "无 CDP 手动启动不会由 Manager 自动操控鼠标键盘；你亲自使用浏览器时该选项不改变真实输入。",
             })
 
+        google_account_count, _ = inspect_google_cookies(profile.get("user_data_dir"))
+        if google_account_count >= 2:
+            issues.append({
+                "severity": "warning",
+                "code": "google_multi_account_linked",
+                "message": (
+                    f"检测到当前浏览器同时登录了 {google_account_count} 个 Gmail 账号"
+                    "（共用同一枚 Google LSID 会话袋与设备指纹），极易引发约 90% 账号连坐触发手机号码验证或批量掉线！"
+                    "强烈建议遵循『一环境一账号』。"
+                ),
+            })
+
+        my_endpoint = parse_proxy_endpoint(profile.get("proxy"))
+        my_ip = (
+            str(saved_geo.get("ip") or "").strip() or None
+            if (profile.get("proxy") or saved_geo.get("connection_mode") != "direct")
+            else None
+        )
+        if my_endpoint or my_ip:
+            shared_count = 0
+            try:
+                from . import database as db
+
+                if db.DB_PATH.exists():
+                    current_id = profile.get("id")
+                    for other in db.list_profiles():
+                        if current_id and other.get("id") == current_id:
+                            continue
+                        other_endpoint = parse_proxy_endpoint(other.get("proxy"))
+                        other_geo = other.get("proxy_geo") if isinstance(other.get("proxy_geo"), dict) else {}
+                        other_ip = (
+                            str(other_geo.get("ip") or "").strip() or None
+                            if (other.get("proxy") or other_geo.get("connection_mode") != "direct")
+                            else None
+                        )
+                        if (my_endpoint and other_endpoint == my_endpoint) or (my_ip and other_ip == my_ip):
+                            shared_count += 1
+            except Exception:
+                shared_count = 0
+            if shared_count >= 1:
+                issues.append({
+                    "severity": "warning",
+                    "code": "shared_proxy_endpoint",
+                    "message": (
+                        f"当前代理出口正与另外 {shared_count} 个浏览器环境共用；"
+                        "同一 IP 加上同机画布连续登录多个账号，容易触发平台同源批量风控。"
+                    ),
+                })
+
         error_count = sum(1 for issue in issues if issue["severity"] == "error")
         warning_count = sum(1 for issue in issues if issue["severity"] == "warning")
         return {
@@ -2762,12 +3001,41 @@ class BrowserManager:
         finally:
             self._launching.discard(profile_id)
 
+    def _should_allow_vault_restore(
+        self,
+        profile: dict[str, Any],
+        user_data_dir: Path,
+        browser_engine: str,
+    ) -> bool:
+        """Allow Cookie Vault recovery only when disk cookies exist or kernel changed.
+
+        Prevents resurrecting stale Google LSID/__Host-GAPS tokens after an
+        explicit clear or fresh reset where ``Default/Cookies`` has zero rows.
+        """
+        if has_persistent_cookies_on_disk(user_data_dir):
+            return True
+        stored_kv = (profile.get("kernel_version") or "").strip()
+        last_ver = (read_profile_last_version(user_data_dir) or "").strip()
+        effective_kv = (
+            self._resolve_profile_kernel(profile)[2] if browser_engine == "cloakbrowser" else ""
+        )
+        majors = {
+            m for v in (stored_kv, last_ver, effective_kv)
+            if v and (m := _kernel_major(v)) is not None
+        }
+        if len(majors) >= 2:
+            return True
+        if stored_kv and last_ver and stored_kv != last_ver:
+            return True
+        return False
+
     async def launch(
         self,
         profile: dict[str, Any],
         launch_mode: str = "manual",
         *,
         headless: bool | None = None,
+        is_relaunch: bool = False,
     ) -> RunningProfile:
         """Launch a browser instance using the configured host runtime.
 
@@ -2853,27 +3121,32 @@ class BrowserManager:
                 )
 
             vault_raw: str | None = None
-            try:
-                from . import database as db
-                vault_raw = db.get_cookie_vault(profile_id)
-            except Exception:
-                vault_raw = None
+            if self._should_allow_vault_restore(profile, user_data_dir, browser_engine):
+                try:
+                    from . import database as db
+                    vault_raw = db.get_cookie_vault(profile_id)
+                except Exception:
+                    vault_raw = None
 
             user_launch_args = list(profile.get("launch_args") or [])
             if requested_launch_mode == "manual" and browser_engine != "webkit":
                 # Every manual launch carries the cookie extension: it imports
                 # the saved cookies and, with this per-launch token, can answer
                 # pull-back requests for browsers the Manager cannot drive.
+                portable_cookies_enabled = parse_fingerprint_options(profile).portable_cookies
                 pull_config = {
                     "apiBase": f"http://127.0.0.1:{server_port()}",
                     "profileId": profile_id,
                     "token": self.cookie_pulls.register_token(profile_id),
+                    "portableCookies": portable_cookies_enabled,
                 }
                 cookie_importer = _sync_cookie_import_extension(
                     user_data_dir,
                     profile.get("cookies_json"),
                     pull_config=pull_config,
                     vault_raw=vault_raw,
+                    portable_cookies=portable_cookies_enabled,
+                    cookie_pulls=self.cookie_pulls,
                 )
                 if cookie_importer is not None:
                     _append_unpacked_extension_arg(user_launch_args, cookie_importer)
@@ -2988,6 +3261,18 @@ class BrowserManager:
                 )
             except Exception as exc:
                 logger.warning("GeoIP lookup failed for %s: %s", profile_id, exc)
+                cached_geo = profile.get("proxy_geo")
+                connection_mode = "proxy" if browser_proxy else "direct"
+                if isinstance(cached_geo, dict) and cached_geo:
+                    cached_mode = cached_geo.get("connection_mode")
+                    if (browser_proxy and cached_mode != "direct") or (not browser_proxy and cached_mode == "direct"):
+                        proxy_geo = {**cached_geo, "connection_mode": connection_mode}
+                        exit_timezone = cached_geo.get("timezone") or None
+                        exit_locale = cached_geo.get("suggested_locale") or None
+                        if exit_timezone and (profile.get("geoip") or not resolved_timezone):
+                            resolved_timezone = exit_timezone
+                        if exit_locale and (profile.get("geoip") or not resolved_locale):
+                            resolved_locale = exit_locale
 
             fixed_language = parse_fingerprint_options(profile).language
             if fixed_language:
@@ -3001,7 +3286,7 @@ class BrowserManager:
                 _sync_profile_locale(user_data_dir, resolved_locale, preferred=preferred_language)
                 if preferred_language and resolved_locale:
                     resolved_locale = preferred_language
-            if browser_engine == "system_chrome" and proxy:
+            if browser_engine in {"system_chrome", "cloakbrowser"} and proxy:
                 _sync_webrtc_policy(user_data_dir)
             geo_mode, geo_coords = (
                 geolocation_plan(
@@ -3124,7 +3409,7 @@ class BrowserManager:
             startup_urls = _startup_urls_for_profile(profile, profile_id)
 
             if browser_engine == "webkit":
-                profile_cookies = _parse_profile_cookies(profile.get("cookies_json"))
+                profile_cookies = _cookies_for_playwright(profile.get("cookies_json"))
                 try:
                     context = await webkit_ios.launch_webkit_ios_context(
                         profile=profile,
@@ -3155,11 +3440,14 @@ class BrowserManager:
                     resolved_locale = actual_webkit_locale
             elif use_manual_system_chrome or use_manual_cloakbrowser:
                 if _has_restorable_chrome_session(user_data_dir):
-                    # Keep restored tabs and add one local report tab so manual,
-                    # no-CDP launches are still checked on every startup.
-                    manual_start_urls = [
-                        native_start_page_url(profile_id)
-                    ]
+                    if is_relaunch:
+                        manual_start_urls = []
+                    else:
+                        # Keep restored tabs and add one local report tab so manual,
+                        # no-CDP launches are still checked on every startup.
+                        manual_start_urls = [
+                            native_start_page_url(profile_id)
+                        ]
                 else:
                     manual_start_urls = startup_urls
                 manual_launcher = (
@@ -3309,7 +3597,7 @@ class BrowserManager:
                         await context.set_geolocation(geo_coords)
                     except Exception as exc:
                         logger.warning("Geolocation override failed for %s: %s", profile_id, exc)
-                profile_cookies = _parse_profile_cookies(profile.get("cookies_json"))
+                profile_cookies = _cookies_for_playwright(profile.get("cookies_json"))
                 if profile_cookies:
                     try:
                         await context.add_cookies(profile_cookies)
@@ -3321,7 +3609,7 @@ class BrowserManager:
                         if isinstance(live_c, list) and not any(
                             isinstance(c, dict) and float(c.get("expires") or -1) > 0 for c in live_c
                         ):
-                            vault_c = _parse_profile_cookies(vault_raw)
+                            vault_c = _cookies_for_playwright(vault_raw)
                             if vault_c:
                                 await context.add_cookies(vault_c)
                     except Exception as exc:
@@ -3749,23 +4037,111 @@ class BrowserManager:
         except Exception as exc:
             logger.debug("Could not persist stop status for %s: %s", profile_id, exc)
 
-    async def switch_running_proxy(
+    def _expected_timezone_and_locale(
+        self,
+        profile: dict[str, Any],
+        geo: dict[str, Any] | None,
+    ) -> tuple[str | None, str | None]:
+        """Compute expected ``(timezone, locale)`` using the exact rules of ``launch()``."""
+        resolved_timezone = profile.get("timezone") or None
+        resolved_locale = profile.get("locale") or None
+        if isinstance(geo, dict):
+            exit_timezone = geo.get("timezone") or None
+            exit_locale = geo.get("suggested_locale") or None
+            if exit_timezone and (profile.get("geoip") or not resolved_timezone):
+                resolved_timezone = exit_timezone
+            if exit_locale and (profile.get("geoip") or not resolved_locale):
+                resolved_locale = exit_locale
+
+        fixed_language = parse_fingerprint_options(profile).language
+        if fixed_language:
+            resolved_locale = fixed_language
+        elif self._browser_engine(profile) != "webkit" and profile.get("user_data_dir"):
+            preferred = settings_preferred_language(Path(profile["user_data_dir"]))
+            if preferred and resolved_locale:
+                resolved_locale = preferred
+        return resolved_timezone, resolved_locale
+
+    async def _reset_profile_identity(
         self,
         profile_id: str,
         updated_profile: dict[str, Any],
     ) -> dict[str, Any]:
-        """Hot-swap the upstream proxy of an already-running browser without closing it.
+        """Wipe ``user_data_dir``, clear Cookie Vault, and roll a fresh seed/persona."""
+        from . import database as db
+        from . import profile_reset
 
-        Validates and probes the new proxy before mutating the active tunnel; if the
-        new proxy is unreachable, raises ``BrowserLaunchError`` while leaving the
-        current upstream intact. On success, drops pooled keep-alive tunnels so the
-        next browser page refresh immediately uses the new exit IP.
+        self.cookie_pulls.drop(profile_id)
+        data_dir = (
+            profile_reset.owned_data_dir(updated_profile, db.DATA_DIR / "profiles")
+            or profile_reset.owned_data_dir(updated_profile, self.runtime.data_dir / "profiles")
+        )
+        if data_dir is None and updated_profile.get("user_data_dir"):
+            try:
+                candidate_dir = Path(updated_profile["user_data_dir"]).resolve()
+                runtime_root = self.runtime.data_dir.resolve()
+                if candidate_dir != runtime_root and candidate_dir.is_relative_to(runtime_root):
+                    data_dir = candidate_dir
+            except (OSError, ValueError):
+                data_dir = None
+
+        if data_dir is not None:
+            await asyncio.to_thread(profile_reset.wipe_data_dir, data_dir)
+
+        with suppress(Exception):
+            db.clear_cookie_vault(profile_id)
+
+        fresh_fields = profile_reset.fresh_identity(
+            updated_profile,
+            host_os=self.runtime.host_os,
+            native=self._browser_engine(updated_profile) == "system_chrome",
+        )
+        updated_profile.update(fresh_fields)
+        db_fields = {
+            **{
+                k: updated_profile[k]
+                for k in ("proxy", "proxy_id", "proxy_connection_mode", "relay_id")
+                if k in updated_profile
+            },
+            **fresh_fields,
+        }
+        with suppress(Exception):
+            if db.DB_PATH.exists():
+                db.update_profile(profile_id, **db_fields)
+        return fresh_fields
+
+    async def switch_running_proxy(
+        self,
+        profile_id: str,
+        updated_profile: dict[str, Any],
+        *,
+        reset_identity: bool = False,
+    ) -> dict[str, Any]:
+        """Switch a profile's proxy with lossless preflight and fingerprint sync.
+
+        1. Pre-validates and probes the new proxy (and resolves its GeoIP) BEFORE
+           touching the running window or existing tunnel; a dead proxy raises
+           ``BrowserLaunchError`` (HTTP 400) while leaving the current browser intact.
+        2. Only hot-swaps ``Socks5ProxySwitch`` in-place when exit IP, timezone, and
+           locale are all unchanged and ``reset_identity`` is False.
+        3. Otherwise gracefully stops the browser first (saving tabs and freeing the
+           single free-tier concurrency seat, plus destroying stale TLS 1.3 tickets /
+           HTTP/2 pools) and seamlessly relaunches with synchronized CLI fingerprint
+           flags (``--fingerprint-webrtc-ip``, ``--fingerprint-timezone``,
+           ``--fingerprint-locale``, ``Preferences.intl``).
         """
         running = self.running.get(profile_id)
         if running is None:
-            return {"applied_live": False, "requires_restart": False, "proxy_geo": None}
-        if running.proxy_switch is None:
-            return {"applied_live": False, "requires_restart": True, "proxy_geo": running.proxy_geo}
+            if reset_identity:
+                await self._reset_profile_identity(profile_id, updated_profile)
+            return {
+                "applied_live": False,
+                "relaunched": False,
+                "was_reset": bool(reset_identity),
+                "region_changed": False,
+                "requires_restart": False,
+                "proxy_geo": None,
+            }
 
         raw_proxy = updated_profile.get("proxy") or None
         proxy = _normalize_proxy(raw_proxy) if raw_proxy else None
@@ -3779,7 +4155,11 @@ class BrowserManager:
         )
         user_data_dir = Path(updated_profile["user_data_dir"])
         new_xray: XrayProcess | None = None
+        temp_switch: Socks5ProxySwitch | None = None
         new_upstream: str | None = proxy
+        connection_mode = "proxy" if proxy else "direct"
+        new_geo: dict[str, Any] = {"connection_mode": connection_mode}
+
         try:
             if relay:
                 new_xray = await start_xray_proxy(
@@ -3797,6 +4177,9 @@ class BrowserManager:
                 )
                 new_upstream = new_xray.browser_proxy
 
+            connection_mode = "proxy" if new_upstream else "direct"
+            new_geo = {"connection_mode": connection_mode}
+
             if new_upstream:
                 probe = await asyncio.to_thread(
                     probe_proxy,
@@ -3804,45 +4187,145 @@ class BrowserManager:
                 )
                 if not probe.ok:
                     raise BrowserLaunchError(f"切换代理失败：新代理不可用，{probe.message}")
+                temp_switch = Socks5ProxySwitch(new_upstream)
+                geo_proxy = await temp_switch.start()
+            else:
+                geo_proxy = None
+
+            try:
+                geo = await asyncio.wait_for(fetch_proxy_geo(geo_proxy), timeout=12)
+                if isinstance(geo, dict):
+                    new_geo = {**geo, "connection_mode": connection_mode}
+            except Exception as exc:
+                logger.warning("GeoIP lookup during proxy switch precheck failed for %s: %s", profile_id, exc)
         except BaseException:
-            if new_xray is not None:
-                await new_xray.close()
-            raise
-
-        old_xray = running.xray_process
-        running.proxy_switch.switch_upstream(new_upstream)
-        running.xray_process = new_xray
-        if old_xray is not None:
-            with suppress(Exception):
-                await old_xray.close()
-
-        connection_mode = "proxy" if new_upstream else "direct"
-        new_geo: dict[str, Any] = {"connection_mode": connection_mode}
-        try:
-            geo = await asyncio.wait_for(
-                fetch_proxy_geo(running.proxy_switch.browser_proxy if new_upstream else None),
-                timeout=10,
-            )
-            new_geo = {**geo, "connection_mode": connection_mode}
-        except Exception as exc:
-            logger.warning("GeoIP lookup after live proxy switch failed for %s: %s", profile_id, exc)
-
-        running.proxy_geo = new_geo
-        if running.context is not None and running.browser_engine in {"cloakbrowser", "webkit"}:
-            _, geo_coords = geolocation_plan(updated_profile, new_geo, can_override=True)
-            if geo_coords:
+            if temp_switch is not None:
                 with suppress(Exception):
-                    await running.context.set_geolocation(geo_coords)
+                    await temp_switch.close()
+            if new_xray is not None:
+                with suppress(Exception):
+                    await new_xray.close()
+            raise
+        finally:
+            if temp_switch is not None:
+                with suppress(Exception):
+                    await temp_switch.close()
+                temp_switch = None
+
+        old_geo = running.proxy_geo if isinstance(running.proxy_geo, dict) else {}
+        old_ip = old_geo.get("ip") or None
+        old_country = old_geo.get("country_code") or None
+        old_tz = running.effective_timezone
+        old_locale = running.effective_locale
+
+        next_ip = new_geo.get("ip") or None
+        next_country = new_geo.get("country_code") or None
+        next_tz, next_locale = self._expected_timezone_and_locale(updated_profile, new_geo)
+        region_changed = bool(
+            (old_country and next_country and old_country != next_country)
+            or (old_tz and next_tz and old_tz != next_tz)
+        )
+
+        can_swap_live = (
+            not reset_identity
+            and running.proxy_switch is not None
+            and bool(next_ip)
+            and next_ip == old_ip
+            and next_tz == old_tz
+            and next_locale == old_locale
+        )
+        if can_swap_live:
+            old_xray = running.xray_process
+            running.proxy_switch.switch_upstream(new_upstream)
+            running.xray_process = new_xray
+            if old_xray is not None:
+                with suppress(Exception):
+                    await old_xray.close()
+            running.proxy_geo = new_geo
+            if running.context is not None and running.browser_engine in {"cloakbrowser", "webkit"}:
+                _, geo_coords = geolocation_plan(updated_profile, new_geo, can_override=True)
+                if geo_coords:
+                    with suppress(Exception):
+                        await running.context.set_geolocation(geo_coords)
+            try:
+                from . import database as db
+                if db.DB_PATH.exists():
+                    db.mark_profile_opened(profile_id, new_geo)
+            except Exception as exc:
+                logger.debug("Could not persist proxy_geo after live switch for %s: %s", profile_id, exc)
+
+            return {
+                "applied_live": True,
+                "relaunched": False,
+                "was_reset": False,
+                "region_changed": region_changed,
+                "requires_restart": False,
+                "proxy_geo": new_geo,
+            }
+
+        # Close temporary precheck Xray before relaunching so launch() starts clean.
+        if new_xray is not None:
+            with suppress(Exception):
+                await new_xray.close()
+            new_xray = None
+
+        prev_mode = running.launch_mode or "manual"
+        prev_headless = running.headless
+        await self.stop(profile_id, reason="切换代理并同步浏览器指纹")
+
+        if reset_identity:
+            await self._reset_profile_identity(profile_id, updated_profile)
+
+        if updated_profile.get("geoip"):
+            if new_geo.get("timezone"):
+                updated_profile["timezone"] = new_geo["timezone"]
+            if new_geo.get("suggested_locale"):
+                updated_profile["locale"] = new_geo["suggested_locale"]
+        if new_geo.get("ip"):
+            updated_profile["proxy_geo"] = new_geo
+
         try:
             from . import database as db
-            db.mark_profile_opened(profile_id, new_geo)
+            if db.DB_PATH.exists():
+                persist_cols = {
+                    k: updated_profile[k]
+                    for k in ("proxy", "proxy_id", "proxy_connection_mode", "relay_id", "timezone", "locale")
+                    if k in updated_profile
+                }
+                if persist_cols:
+                    db.update_profile(profile_id, **persist_cols)
         except Exception as exc:
-            logger.debug("Could not persist proxy_geo after live switch for %s: %s", profile_id, exc)
+            logger.debug("Could not pre-persist profile fields before relaunch for %s: %s", profile_id, exc)
+
+        relaunched = await self.launch(
+            updated_profile,
+            launch_mode=prev_mode,
+            headless=prev_headless,
+            is_relaunch=not reset_identity,
+        )
+        final_geo = (
+            self.running[profile_id].proxy_geo
+            if profile_id in self.running and self.running[profile_id].proxy_geo
+            else (
+                relaunched.proxy_geo
+                if relaunched is not None and getattr(relaunched, "proxy_geo", None)
+                else new_geo
+            )
+        )
+        try:
+            from . import database as db
+            if db.DB_PATH.exists() and final_geo:
+                db.mark_profile_opened(profile_id, final_geo)
+        except Exception as exc:
+            logger.debug("Could not persist proxy_geo after relaunch for %s: %s", profile_id, exc)
 
         return {
-            "applied_live": True,
+            "applied_live": False,
+            "relaunched": True,
+            "was_reset": bool(reset_identity),
+            "region_changed": region_changed,
             "requires_restart": False,
-            "proxy_geo": new_geo,
+            "proxy_geo": final_geo,
         }
 
     def get_status(self, profile_id: str, profile: dict[str, Any] | None = None) -> dict[str, Any]:

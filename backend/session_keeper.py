@@ -41,17 +41,34 @@ SESSION_KEEPER_DIRNAME = "manager-session-keeper"
 
 
 WORKER = r"""
-const CONFIG = __CONFIG__;
 const SNAPSHOT_KEY = "managerSessionSnapshot";
 // Give Chromium's own session restore time to open its windows first.
 const RESTORE_DELAY_MS = 2500;
 
-const isRestorable = (url) =>
-  typeof url === "string" && /^https?:\/\//i.test(url) && !url.startsWith(CONFIG.managerOrigin);
+let cachedConfig = null;
+const loadRuntimeConfig = async () => {
+  try {
+    const resp = await fetch(chrome.runtime.getURL("runtime_config.json"), { cache: "no-store" });
+    if (resp && resp.ok) {
+      const cfg = await resp.json();
+      if (cfg && typeof cfg.managerOrigin === "string") {
+        cachedConfig = cfg;
+        return cfg;
+      }
+    }
+  } catch (_) {}
+  return cachedConfig || { managerOrigin: "" };
+};
+
+const isRestorable = (url, managerOrigin) =>
+  typeof url === "string" &&
+  /^https?:\/\//i.test(url) &&
+  (!managerOrigin || !url.startsWith(managerOrigin));
 
 const normalWindows = () => chrome.windows.getAll({ populate: true, windowTypes: ["normal"] });
 
 const saveSnapshot = async () => {
+  const { managerOrigin } = await loadRuntimeConfig();
   const windows = await normalWindows();
   // No windows means the last one is closing or the browser is quitting:
   // keep the previous snapshot so those tabs can come back.
@@ -60,7 +77,7 @@ const saveSnapshot = async () => {
     .map((win) => ({
       tabs: (win.tabs || [])
         .map((tab) => ({ url: tab.url || tab.pendingUrl, pinned: Boolean(tab.pinned), active: Boolean(tab.active) }))
-        .filter((tab) => isRestorable(tab.url)),
+        .filter((tab) => isRestorable(tab.url, managerOrigin)),
     }))
     .filter((win) => win.tabs.length > 0);
   if (saved.length === 0) return;
@@ -86,11 +103,12 @@ const restoreIfNeeded = async () => {
     await session.set({ restoreChecked: true });
   }
   await new Promise((resolve) => setTimeout(resolve, RESTORE_DELAY_MS));
+  const { managerOrigin } = await loadRuntimeConfig();
   const stored = (await chrome.storage.local.get(SNAPSHOT_KEY))[SNAPSHOT_KEY];
   if (!stored || !Array.isArray(stored.windows) || stored.windows.length === 0) return;
   const windows = await normalWindows();
   const open = windows.flatMap((win) => win.tabs || []).map((tab) => tab.url || tab.pendingUrl);
-  if (open.some(isRestorable)) return;  // Chromium restored the session itself.
+  if (open.some((url) => isRestorable(url, managerOrigin))) return;  // Chromium restored the session itself.
   for (const [index, saved] of stored.windows.entries()) {
     if (index === 0 && windows.length > 0) {
       let first = true;
@@ -148,9 +166,9 @@ def sync_session_keeper_extension(user_data_dir: Path, *, port: int) -> Path:
         "chrome_settings_overrides": {"search_provider": GOOGLE_SEARCH_PROVIDER},
     }
     config = {"managerOrigin": f"http://127.0.0.1:{port}"}
-    worker = WORKER.replace("__CONFIG__", json.dumps(config, separators=(",", ":")))
     (extension_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    (extension_dir / "service_worker.js").write_text(worker, encoding="utf-8")
+    (extension_dir / "runtime_config.json").write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+    (extension_dir / "service_worker.js").write_text(WORKER, encoding="utf-8")
     return extension_dir
 
 

@@ -2,7 +2,10 @@ import type { components } from "../../shared/api/schema";
 
 type Schemas = components["schemas"];
 
-export type Profile = Schemas["ProfileResponse"];
+export type Profile = Schemas["ProfileResponse"] & {
+  google_account_count?: number;
+  has_google_session_binding?: boolean;
+};
 export type ProfileCreate = Schemas["ProfileCreate"];
 export type ProfileGroup = Schemas["GroupResponse"];
 export type LaunchMode = "manual" | "debug";
@@ -113,11 +116,15 @@ export interface SwitchProxyInput {
   proxy_id?: string | null;
   proxy_connection_mode?: "direct" | "relay";
   relay_id?: string | null;
+  reset_identity?: boolean;
 }
 
 export interface SwitchProxyResult {
   ok: boolean;
   applied_live: boolean;
+  relaunched?: boolean;
+  was_reset?: boolean;
+  region_changed?: boolean;
   requires_restart: boolean;
   proxy_geo: {
     ip?: string | null;

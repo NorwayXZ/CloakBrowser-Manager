@@ -1,9 +1,11 @@
 // Runs the generated session-keeper service worker against a fake chrome API.
 // Usage: node session_keeper_harness.mjs <service_worker.js> <scenario>
 import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import vm from "node:vm";
 
 const [, , workerPath, scenario] = process.argv;
+const extDir = dirname(workerPath);
 const listeners = {};
 const on = (name) => ({ addListener: (fn) => { listeners[name] = fn; } });
 const state = { windows: [], storage: {}, session: {}, created: [], createdWindows: [] };
@@ -31,12 +33,25 @@ const chrome = {
       set: async (obj) => { Object.assign(state.session, obj); },
     },
   },
-  runtime: { onStartup: on("runtime.onStartup"), onInstalled: on("runtime.onInstalled") },
+  runtime: {
+    getURL: (relPath) => `chrome-extension://local/${relPath}`,
+    onStartup: on("runtime.onStartup"),
+    onInstalled: on("runtime.onInstalled"),
+  },
 };
 
 const pending = [];
+const localFetch = async (url) => {
+  const prefix = "chrome-extension://local/";
+  if (typeof url === "string" && url.startsWith(prefix)) {
+    const body = readFileSync(join(extDir, url.slice(prefix.length)), "utf8");
+    return { ok: true, status: 200, json: async () => JSON.parse(body) };
+  }
+  throw new Error(`External network blocked in offline session_keeper: ${url}`);
+};
 const context = vm.createContext({
   chrome,
+  fetch: localFetch,
   JSON, Promise, Date, Array, console,
   // Timers run as soon as the current work settles, so the test needs no waiting.
   setTimeout: (fn) => { const p = Promise.resolve().then(fn); pending.push(p); return pending.length; },

@@ -768,13 +768,14 @@ describe("nursery isolation", () => {
     expect(screen.queryByText("Gmail电脑产房-1")).not.toBeInTheDocument();
   });
 
-  it("hot-swaps a running profile's SOCKS5 proxy straight from the row without closing it", async () => {
+  it("switches a running profile's proxy with honest fingerprint sync copy and no misleading hot-swap claims", async () => {
     const runningAmazon = makeProfile({
       ...AMAZON,
       status: "running",
       launch_mode: "manual",
       proxy: "socks5://hk:pass@198.51.100.10:1080",
       proxy_geo: { ip: "198.51.100.10", country: "Hong Kong", country_code: "HK" },
+      has_google_session_binding: true,
     });
     profiles = [runningAmazon];
     const switchedProfile = makeProfile({
@@ -792,7 +793,10 @@ describe("nursery isolation", () => {
           profiles = [switchedProfile];
           return {
             ok: true,
-            applied_live: true,
+            applied_live: false,
+            relaunched: true,
+            was_reset: false,
+            region_changed: true,
             requires_restart: false,
             proxy_geo: { ip: "203.0.113.88", country: "Singapore", country_code: "SG" },
             profile: switchedProfile,
@@ -801,15 +805,24 @@ describe("nursery isolation", () => {
       },
     ]);
 
-    fireEvent.click(screen.getByRole("button", { name: "切换「Amazon Seller #1」的代理" }));
+    const switchBtn = screen.getByRole("button", { name: "切换「Amazon Seller #1」的代理" });
+    expect(switchBtn).toHaveAttribute("title", "切换代理并同步 WebRTC / 时区指纹");
+    fireEvent.click(switchBtn);
+
     const dialog = await screen.findByRole("dialog", { name: /切换代理 · Amazon Seller #1/ });
-    expect(dialog).toHaveTextContent("免关窗实时切换");
+    expect(dialog).toHaveTextContent("切换并自动同步指纹");
+    expect(dialog).toHaveTextContent("切换后会自动重开窗口并恢复当前标签页");
+    expect(dialog).toHaveTextContent("LSID");
+    expect(dialog).toHaveTextContent("__Host-GAPS");
+    expect(dialog).not.toHaveTextContent("免关窗实时切换");
+    expect(dialog).not.toHaveTextContent("立即热切");
+    expect(dialog).not.toHaveTextContent("⌘R");
 
     // Paste full Singapore SOCKS5 URL directly into Host input -> auto-splits host/port/auth
     const hostInput = within(dialog).getByPlaceholderText("例如 sg.proxy.example.com");
     fireEvent.change(hostInput, { target: { value: "socks5://sg:pass@203.0.113.88:1080" } });
 
-    fireEvent.click(within(dialog).getByRole("button", { name: "立即热切" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "切换并同步指纹" }));
 
     await waitFor(() => {
       const postCalls = calls(fetchMock, "POST", /\/api\/profiles\/a\/switch-proxy$/);
@@ -817,8 +830,193 @@ describe("nursery isolation", () => {
       expect(bodyOf(postCalls[0])).toMatchObject({
         proxy: "socks5://sg:pass@203.0.113.88:1080",
         proxy_connection_mode: "direct",
+        reset_identity: false,
       });
     });
+    expect(await screen.findByText("已切换代理并同步「Amazon Seller #1」指纹")).toBeInTheDocument();
     expect(await within(row("Amazon Seller #1")).findByText("203.0.113.88")).toBeInTheDocument();
+  });
+
+  it("renders IP quality / rotating-IP warnings and supports two-step reset_identity when switching proxy for a new account", async () => {
+    const usedProfile = makeProfile({
+      ...AMAZON,
+      status: "stopped",
+      google_account_count: 2,
+      has_google_session_binding: true,
+    });
+    profiles = [usedProfile];
+    const resetSwitched = makeProfile({
+      ...usedProfile,
+      proxy: "socks5://us:pass@198.51.100.77:1080",
+      proxy_geo: { ip: "198.51.100.77", country: "United States", country_code: "US" },
+      google_account_count: 0,
+      has_google_session_binding: false,
+    });
+    const { fetchMock } = await renderList([
+      { path: "/api/proxy-presets", respond: [] },
+      { path: "/api/relay-nodes", respond: [] },
+      {
+        method: "POST",
+        path: "/api/proxy/test",
+        respond: {
+          ok: true,
+          ip: "198.51.100.77",
+          country: "United States",
+          country_code: "US",
+          suggested_locale: "en-US",
+          region: "New York",
+          city: "Sayville",
+          timezone: "America/New_York",
+          org: "AS12345 Datacenter",
+          asn: "AS12345",
+          source: "ipapi.co",
+          handshake_ms: 140,
+          rotating_ip: true,
+          exit_ips: ["198.51.100.77", "198.51.100.99"],
+          ip_quality: {
+            verdict: "flagged",
+            summary: "该出口被标记为高风险机房代理 / Shadowsocks 节点",
+            signals: [{ source: "IPQS", status: "flagged", detail: "Shadowsocks / Datacenter Proxy" }],
+            links: [{ name: "Scamalytics", url: "https://scamalytics.com/ip/198.51.100.77" }],
+          },
+        },
+      },
+      {
+        method: "POST",
+        path: "/api/profiles/a/switch-proxy",
+        respond: () => {
+          profiles = [resetSwitched];
+          return {
+            ok: true,
+            applied_live: false,
+            relaunched: false,
+            was_reset: true,
+            region_changed: true,
+            requires_restart: false,
+            proxy_geo: { ip: "198.51.100.77", country: "United States", country_code: "US" },
+            profile: resetSwitched,
+          };
+        },
+      },
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: "切换「Amazon Seller #1」的代理" }));
+    const dialog = await screen.findByRole("dialog", { name: /切换代理 · Amazon Seller #1/ });
+    expect(dialog).toHaveTextContent("防串联警告：当前环境已登录 2 个 Gmail 账号");
+
+    const hostInput = within(dialog).getByPlaceholderText("例如 sg.proxy.example.com");
+    fireEvent.change(hostInput, { target: { value: "socks5://us:pass@198.51.100.77:1080" } });
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "先测一下新代理" }));
+    const qualityPanel = await within(dialog).findByTestId("ip-quality");
+    expect(qualityPanel).toHaveTextContent("IP 质量：已被标记");
+    expect(qualityPanel).toHaveTextContent("该出口被标记为高风险机房代理 / Shadowsocks 节点");
+    expect(within(dialog).getByText("检测到出口跳 IP（轮换代理）")).toBeInTheDocument();
+    expect(within(dialog).getByText(/198\.51\.100\.77、198\.51\.100\.99/)).toBeInTheDocument();
+    const summaryBox = within(dialog).getByTestId("proxy-test-summary");
+    expect(summaryBox).not.toHaveClass("bg-success-soft");
+    expect(summaryBox).toHaveClass("bg-danger-soft");
+
+    // Step 1 of reset_identity: expands inline confirmation without firing request yet
+    fireEvent.click(within(dialog).getByRole("button", { name: "换代理并重置全新指纹（登新号）" }));
+    expect(calls(fetchMock, "POST", /\/api\/profiles\/a\/switch-proxy$/)).toHaveLength(0);
+    expect(within(dialog).getByText(/确认清空当前浏览器全部历史 Cookie/)).toBeInTheDocument();
+
+    // Step 2: confirm reset_identity
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认换代理并重置" }));
+    await waitFor(() => {
+      const postCalls = calls(fetchMock, "POST", /\/api\/profiles\/a\/switch-proxy$/);
+      expect(postCalls).toHaveLength(1);
+      expect(bodyOf(postCalls[0])).toMatchObject({
+        proxy: "socks5://us:pass@198.51.100.77:1080",
+        reset_identity: true,
+      });
+    });
+    expect(await screen.findByText("已换代理并重置「Amazon Seller #1」为全新环境")).toBeInTheDocument();
+  });
+
+  it("shows the 多号同窗 warning badge only when google_account_count >= 2", async () => {
+    profiles = [
+      makeProfile({ id: "jp", name: "日本", google_account_count: 8, has_google_session_binding: true }),
+      makeProfile({ id: "one", name: "单号环境", google_account_count: 1, has_google_session_binding: true }),
+      makeProfile({ id: "zero", name: "空环境", google_account_count: 0 }),
+    ];
+    const { container } = await renderList();
+
+    const jpRow = row("日本");
+    const badge = within(jpRow).getByText("多号同窗 · 8");
+    expect(badge).toBeInTheDocument();
+    expect(badge.closest("[title]")).toHaveAttribute(
+      "title",
+      "该浏览器同时登录了 8 个 Gmail 账号，共用同一 Google 会话袋极易连坐触发手机验证，建议一环境一账号",
+    );
+    expect(within(row("单号环境")).queryByText(/多号同窗/)).not.toBeInTheDocument();
+    expect(within(row("空环境")).queryByText(/多号同窗/)).not.toBeInTheDocument();
+    await expectNoAxeViolations(container);
+  });
+
+  it("offers relay launch to serially close a running CloakBrowser window before opening the next one", async () => {
+    const order: string[] = [];
+    profiles = [
+      makeProfile({ ...AMAZON, status: "running", browser_engine: "cloakbrowser" }),
+      makeProfile({ ...ETSY, status: "stopped", browser_engine: "cloakbrowser" }),
+    ];
+    const { fetchMock } = await renderList([
+      { path: /\/api\/profiles\/e\/preflight/, respond: PASS },
+      {
+        method: "POST",
+        path: "/api/profiles/a/stop",
+        respond: () => {
+          order.push("stop:a");
+          profiles = profiles.map((p) => (p.id === "a" ? { ...p, status: "stopped" } : p));
+          return { ok: true };
+        },
+      },
+      {
+        method: "POST",
+        path: "/api/profiles/e/launch",
+        respond: () => {
+          order.push("launch:e");
+          profiles = profiles.map((p) => (p.id === "e" ? { ...p, status: "running", launch_mode: "manual" } : p));
+          return { profile_id: "e", status: "running", runtime_mode: "native", viewer_mode: "native-window", launch_mode: "manual" };
+        },
+      },
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: "打开「Etsy UK」" }));
+    const dialog = await screen.findByRole("dialog", { name: "打开前检查" });
+    expect(dialog).toHaveTextContent("检测到已有防检测窗口正在运行");
+    const relayBtn = within(dialog).getByRole("button", { name: "先关闭「Amazon Seller #1」并接力打开" });
+    expect(relayBtn).toBeInTheDocument();
+
+    fireEvent.click(relayBtn);
+    await waitFor(() => expect(order).toEqual(["stop:a", "launch:e"]));
+    expect(calls(fetchMock, "POST", /\/api\/profiles\/a\/stop$/)).toHaveLength(1);
+    expect(calls(fetchMock, "POST", /\/api\/profiles\/e\/launch$/)).toHaveLength(1);
+    expect(await screen.findByText("已打开「Etsy UK」")).toBeInTheDocument();
+    expect(screen.getByText(/已先关闭「Amazon Seller #1」释放并发座位/)).toBeInTheDocument();
+  });
+
+  it("explains relay launch in the error toast if the user clicks normal launch and hits the concurrency limit", async () => {
+    profiles = [
+      makeProfile({ ...AMAZON, status: "running", browser_engine: "cloakbrowser" }),
+      makeProfile({ ...ETSY, status: "stopped", browser_engine: "cloakbrowser" }),
+    ];
+    await renderList([
+      { path: /\/api\/profiles\/e\/preflight/, respond: PASS },
+      {
+        method: "POST",
+        path: "/api/profiles/e/launch",
+        status: 409,
+        respond: { detail: "授权并发已满，请先关闭其他伪装画像" },
+      },
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: "打开「Etsy UK」" }));
+    const dialog = await screen.findByRole("dialog", { name: "打开前检查" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "继续启动" }));
+
+    expect(await screen.findByText("「Etsy UK」没能打开")).toBeInTheDocument();
+    expect(screen.getByText(/当前「Amazon Seller #1」正在运行.*接力打开/)).toBeInTheDocument();
   });
 });

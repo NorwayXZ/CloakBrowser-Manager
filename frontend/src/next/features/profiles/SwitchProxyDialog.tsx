@@ -1,10 +1,12 @@
-import { ArrowLeftRight, Wifi } from "lucide-react";
+import { ArrowLeftRight, RotateCcw, Wifi } from "lucide-react";
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { cn } from "../../shared/lib/cn";
 import { maskProxy } from "../../shared/lib/mask";
 import { Banner, Button, Dialog, FormField, Input, Segmented, Select, Textarea, useToast } from "../../ui";
 import { editorApi, useProxyPresets } from "../editor/api";
 import { parseProxy, proxyFromParts, type ProxyKind, type ProxyParts, type ProxyScheme } from "../editor/model";
+import { IpQualityPanel } from "../editor/sections/ProxySection";
 import type { ProxyTestResult } from "../editor/types";
 import { RelayRouteFields } from "../proxies/RelayRouteFields";
 import { profileKeys, profilesApi } from "./api";
@@ -31,13 +33,27 @@ export function SwitchProxyDialog({ profile, onClose }: { profile: Profile; onCl
   const [relayId, setRelayId] = useState<string | null>(profile.relay_id ?? null);
   const [testing, setTesting] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [submittingReset, setSubmittingReset] = useState(false);
+  const [confirmingReset, setConfirmingReset] = useState(false);
   const [testResult, setTestResult] = useState<ProxyTestResult | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const running = isRunning(profile);
-  const startedWithProxy = Boolean(profile.proxy);
   const nextProxy = proxyFromParts(parts);
   const needsAddress = parts.kind !== "none" && !nextProxy;
+  const hasHistoryBinding = Boolean(
+    profile.has_google_session_binding || (profile.google_account_count ?? 0) > 0 || profile.last_opened_at,
+  );
+
+  const testVerdict = testResult?.ip_quality?.verdict;
+  const testSummaryBoxClass =
+    testVerdict === "flagged"
+      ? "border-danger/30 bg-danger-soft"
+      : testVerdict === "suspicious" || testResult?.rotating_ip
+        ? "border-warning/30 bg-warning-soft"
+        : testVerdict === "unknown"
+          ? "border-border bg-surface-2"
+          : "border-success/30 bg-success-soft";
 
   const updateParts = (next: ProxyParts) => {
     setParts(next);
@@ -105,13 +121,14 @@ export function SwitchProxyDialog({ profile, onClose }: { profile: Profile; onCl
     }
   };
 
-  const submit = async () => {
+  const submit = async (resetIdentity = false) => {
     if (saving) return;
     if (needsAddress) {
       setError("请先填写完整的代理主机和端口");
       return;
     }
     setSaving(true);
+    setSubmittingReset(resetIdentity);
     setError(null);
     try {
       const res = await profilesApi.switchProxy(profile.id, {
@@ -119,6 +136,7 @@ export function SwitchProxyDialog({ profile, onClose }: { profile: Profile; onCl
         proxy_id: proxyId,
         proxy_connection_mode: routeMode,
         relay_id: routeMode === "relay" ? relayId : null,
+        reset_identity: resetIdentity,
       });
       queryClient.setQueryData<Profile[]>(profileKeys.list, (list) =>
         list ? list.map((p) => (p.id === res.profile.id ? res.profile : p)) : list,
@@ -126,19 +144,33 @@ export function SwitchProxyDialog({ profile, onClose }: { profile: Profile; onCl
       void queryClient.invalidateQueries({ queryKey: profileKeys.list });
 
       const exitSummary = [res.proxy_geo?.country, res.proxy_geo?.ip].filter(Boolean).join(" · ");
-      if (res.applied_live) {
+      if (res.was_reset) {
         toast.show({
           tone: "success",
-          title: `已实时切换「${profile.name}」的代理`,
+          title: `已换代理并重置「${profile.name}」为全新环境`,
           description: exitSummary
-            ? `新出口 ${exitSummary} —— 无需关闭窗口，回浏览器刷新网页（⌘R）即刻生效！`
-            : "无需关闭窗口，回浏览器刷新网页（⌘R）即刻生效！",
+            ? `新出口 ${exitSummary} —— 旧 Cookie 与设备指纹已清空，可安全登录新账号。`
+            : "旧 Cookie 与设备指纹已清空，可安全登录新账号。",
+        });
+      } else if (res.relaunched) {
+        toast.show({
+          tone: "success",
+          title: `已切换代理并同步「${profile.name}」指纹`,
+          description: exitSummary
+            ? `窗口已用新出口（${exitSummary}）同步 WebRTC / 时区并重开。`
+            : "窗口已用新出口同步 WebRTC / 时区并重开。",
+        });
+      } else if (res.applied_live) {
+        toast.show({
+          tone: "success",
+          title: `已切换「${profile.name}」代理`,
+          description: exitSummary ? `同出口（${exitSummary}）免重启生效。` : "同出口免重启生效。",
         });
       } else if (res.requires_restart) {
         toast.show({
           tone: "info",
           title: `已保存「${profile.name}」的新代理`,
-          description: "该浏览器本次是以直连打开的，重开一次接入代理通道后，后续即可随时中途热切。",
+          description: "重新打开浏览器后将以新代理同步 WebRTC 与时区。",
         });
       } else {
         toast.show({
@@ -152,41 +184,84 @@ export function SwitchProxyDialog({ profile, onClose }: { profile: Profile; onCl
       setError(err instanceof Error && err.message ? err.message : "切换代理失败，请检查代理是否可用");
     } finally {
       setSaving(false);
+      setSubmittingReset(false);
     }
   };
 
   return (
     <Dialog
       open
+      dismissible={!saving}
       onOpenChange={(open) => !open && !saving && onClose()}
       title={`切换代理 · ${profile.name}`}
       description={`当前出口：${proxyHost(profile)}（${locationText(profile)}）`}
       footer={
-        <>
-          <Button variant="ghost" disabled={saving} onClick={onClose}>
-            取消
-          </Button>
-          <Button
-            variant="primary"
-            icon={<ArrowLeftRight className="h-3.5 w-3.5" />}
-            loading={saving}
-            disabled={testing || needsAddress}
-            onClick={() => void submit()}
-          >
-            {running && startedWithProxy ? "立即热切" : "保存切换"}
-          </Button>
-        </>
+        <div className="flex w-full flex-col gap-2.5">
+          {confirmingReset && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-danger/30 bg-danger-soft px-3 py-2 text-xs text-fg"
+            >
+              <span>确认清空当前浏览器全部历史 Cookie、登录态并换新硬件指纹种子？此操作不可撤销。</span>
+              <div className="flex items-center gap-1.5">
+                <Button size="sm" variant="ghost" disabled={saving} onClick={() => setConfirmingReset(false)}>
+                  返回
+                </Button>
+                <Button
+                  size="sm"
+                  variant="danger"
+                  loading={saving && submittingReset}
+                  disabled={saving || testing || needsAddress}
+                  onClick={() => void submit(true)}
+                >
+                  确认换代理并重置
+                </Button>
+              </div>
+            </div>
+          )}
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <Button variant="ghost" disabled={saving} onClick={onClose}>
+              取消
+            </Button>
+            <Button
+              variant="secondary"
+              icon={<RotateCcw className="h-3.5 w-3.5" />}
+              disabled={saving || testing || needsAddress}
+              onClick={() => setConfirmingReset((current) => !current)}
+            >
+              换代理并重置全新指纹（登新号）
+            </Button>
+            <Button
+              variant="primary"
+              icon={<ArrowLeftRight className="h-3.5 w-3.5" />}
+              loading={saving && !submittingReset}
+              disabled={saving || testing || needsAddress}
+              onClick={() => void submit(false)}
+            >
+              {running ? "切换并同步指纹" : "保存代理"}
+            </Button>
+          </div>
+        </div>
       }
     >
       <div className="flex flex-col gap-3.5">
-        {running && startedWithProxy && (
-          <Banner tone="info" title="免关窗实时切换">
-            点「立即热切」不会关闭当前浏览器；切完回网页直接按刷新（⌘R），出口就会立刻变成新代理。
+        {running && (
+          <Banner tone="info" title="切换并自动同步指纹">
+            为防止出现「出口 IP 换到新地区，但 WebRTC IP、时区、语言还留在旧地区」导致 Google 秒弹手机验证，切换后会自动重开窗口并恢复当前标签页。
           </Banner>
         )}
-        {running && !startedWithProxy && (
-          <Banner tone="warning" title="首次从直连切入需重开一次">
-            当前窗口是以「直连」启动的；本次保存后重开一次浏览器接入代理网关，之后中途换任何 SOCKS5 都无需再关窗。
+        {hasHistoryBinding && (
+          <Banner
+            tone="warning"
+            title={
+              (profile.google_account_count ?? 0) >= 2
+                ? `防串联警告：当前环境已登录 ${profile.google_account_count} 个 Gmail 账号`
+                : "防多号串联提示：当前环境存有历史登录痕迹与设备指纹"
+            }
+          >
+            当前浏览器已存有站点设备指纹与历史登录 Cookie（如 Google{" "}
+            <code className="font-mono text-xs">LSID</code> / <code className="font-mono text-xs">__Host-GAPS</code>
+            ）；如果换代理是为了<strong>登录另一个新账号</strong>，只换代理仍会被识别为同一台设备串联操作而触发手机验证！
           </Banner>
         )}
 
@@ -328,13 +403,24 @@ export function SwitchProxyDialog({ profile, onClose }: { profile: Profile; onCl
 
         {error && <Banner tone="danger">{error}</Banner>}
         {testResult && (
-          <div className="rounded-md border border-success/30 bg-success-soft p-2.5 text-xs text-fg">
+          <div
+            data-testid="proxy-test-summary"
+            className={cn("rounded-md border p-2.5 text-xs text-fg", testSummaryBoxClass)}
+          >
             出口 IP：<span className="font-mono font-medium">{testResult.ip ?? "未知"}</span>
             {" · "}国家：{testResult.country ?? "未知"}
             {testResult.timezone ? ` · 时区：${testResult.timezone}` : ""}
             {testResult.handshake_ms != null ? ` · 握手 ${testResult.handshake_ms} ms` : ""}
           </div>
         )}
+        {testResult?.rotating_ip && (
+          <Banner tone="warning" title="检测到出口跳 IP（轮换代理）">
+            {testResult.exit_ips && testResult.exit_ips.length > 1
+              ? `单次检测出现多个出口 IP（${testResult.exit_ips.join("、")}）。浏览途中跳 IP 会导致出口与启动时锁定的 WebRTC / 时区不一致而触发手机验证，请改用固定会话（sticky session）代理。`
+              : "浏览途中跳 IP 会导致出口与启动时锁定的 WebRTC / 时区不一致而触发手机验证，请改用固定会话（sticky session）代理。"}
+          </Banner>
+        )}
+        {testResult?.ip_quality && <IpQualityPanel quality={testResult.ip_quality} />}
       </div>
     </Dialog>
   );

@@ -56,6 +56,7 @@ from . import proxy_rotation
 from . import automation_window
 from . import evolution
 from . import kernel
+from . import google_isolation
 from . import linkability
 from . import secrets_crypto
 from .browser_manager import BrowserLaunchError, BrowserManager, CookiePullError, _normalize_proxy, _validate_proxy
@@ -637,6 +638,11 @@ def _profile_response(profile: dict) -> ProfileResponse:
     )
     payload["tags"] = [TagResponse(**tag) for tag in profile.get("tags", [])]
     payload["fingerprint_options"] = parse_fingerprint_options(profile)
+    google_count, google_binding = google_isolation.inspect_google_cookies(
+        profile.get("user_data_dir")
+    )
+    payload["google_account_count"] = google_count
+    payload["has_google_session_binding"] = google_binding
     if seed_device.applies(
         host_os=browser_mgr.runtime.host_os,
         platform=profile.get("platform"),
@@ -845,6 +851,9 @@ async def update_profile(profile_id: str, req: ProfileUpdate):
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except BrowserLaunchError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        for synced_key in ("timezone", "locale"):
+            if synced_key not in data and candidate.get(synced_key) != existing.get(synced_key):
+                data[synced_key] = candidate.get(synced_key)
 
     try:
         profile = db.update_profile(profile_id, **data)
@@ -853,7 +862,11 @@ async def update_profile(profile_id: str, req: ProfileUpdate):
     if not profile or profile.get("deleted_at"):
         raise HTTPException(status_code=404, detail="Profile not found")
 
-    if switch_res and switch_res.get("applied_live") and switch_res.get("proxy_geo"):
+    if (
+        switch_res
+        and (switch_res.get("applied_live") or switch_res.get("relaunched"))
+        and switch_res.get("proxy_geo")
+    ):
         db.mark_profile_opened(profile_id, switch_res["proxy_geo"])
         profile = db.get_profile(profile_id) or profile
 
@@ -862,7 +875,7 @@ async def update_profile(profile_id: str, req: ProfileUpdate):
 
 @app.post("/api/profiles/{profile_id}/switch-proxy", response_model=SwitchProxyResponse)
 async def switch_profile_proxy(profile_id: str, req: SwitchProxyRequest):
-    """Switch a profile's proxy — hot-swapping live without closing the browser when running."""
+    """Switch a profile's proxy — prechecking losslessly and syncing browser fingerprint."""
     existing = db.get_profile(profile_id)
     if not existing or existing.get("deleted_at"):
         raise HTTPException(status_code=404, detail="Profile not found")
@@ -894,22 +907,33 @@ async def switch_profile_proxy(profile_id: str, req: SwitchProxyRequest):
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    update_fields = {
+    update_fields: dict = {
         "proxy": stored_proxy,
         "proxy_id": resolved_proxy_id,
         "proxy_connection_mode": mode,
         "relay_id": relay_id,
     }
 
-    switch_res = {"applied_live": False, "requires_restart": False, "proxy_geo": None}
-    if profile_id in browser_mgr.running:
-        candidate = {**existing, **update_fields}
-        try:
-            switch_res = await browser_mgr.switch_running_proxy(profile_id, candidate)
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except BrowserLaunchError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    candidate = {**existing, **update_fields}
+    try:
+        switch_res = await browser_mgr.switch_running_proxy(
+            profile_id,
+            candidate,
+            reset_identity=bool(req.reset_identity),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except BrowserLaunchError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if switch_res.get("was_reset"):
+        agent_leases.clear_profile(profile_id)
+        agent_pages.forget(profile_id)
+
+    if switch_res.get("relaunched"):
+        for synced_key in ("timezone", "locale"):
+            if candidate.get(synced_key) != existing.get(synced_key):
+                update_fields[synced_key] = candidate.get(synced_key)
 
     try:
         profile = db.update_profile(profile_id, **update_fields)
@@ -918,13 +942,16 @@ async def switch_profile_proxy(profile_id: str, req: SwitchProxyRequest):
     if not profile or profile.get("deleted_at"):
         raise HTTPException(status_code=404, detail="Profile not found")
 
-    if switch_res.get("applied_live") and switch_res.get("proxy_geo"):
+    if (switch_res.get("applied_live") or switch_res.get("relaunched")) and switch_res.get("proxy_geo"):
         db.mark_profile_opened(profile_id, switch_res["proxy_geo"])
         profile = db.get_profile(profile_id) or profile
 
     return SwitchProxyResponse(
         ok=True,
         applied_live=bool(switch_res.get("applied_live")),
+        relaunched=bool(switch_res.get("relaunched")),
+        was_reset=bool(switch_res.get("was_reset")),
+        region_changed=bool(switch_res.get("region_changed")),
         requires_restart=bool(switch_res.get("requires_restart")),
         proxy_geo=switch_res.get("proxy_geo"),
         profile=_profile_response(profile),
@@ -2880,6 +2907,19 @@ async def cookie_pull_result(profile_id: str, request: Request, raw: dict = Body
     return {"ok": True}
 
 
+@app.get("/ext/cookie-pull/{profile_id}/bootstrap", include_in_schema=False)
+async def cookie_pull_bootstrap(profile_id: str, request: Request):
+    """Single-use in-memory cookie bootstrap for the profile's MV3 importer."""
+    _require_local(request)
+    token = request.headers.get("x-profile-token")
+    if not browser_mgr.cookie_pulls.token_valid(profile_id, token):
+        raise HTTPException(status_code=403, detail="无效的运行令牌")
+    payload = browser_mgr.cookie_pulls.consume_bootstrap(profile_id, token)
+    if payload is None:
+        return {"cookies_payload": None, "vault_cookies": []}
+    return payload
+
+
 @app.post("/ext/cookie-pull/{profile_id}/autosave", include_in_schema=False)
 async def cookie_pull_autosave(profile_id: str, request: Request, raw: dict = Body(...)):
     """Background live-cookie vault backup from the profile's own extension."""
@@ -2887,6 +2927,9 @@ async def cookie_pull_autosave(profile_id: str, request: Request, raw: dict = Bo
     token = request.headers.get("x-profile-token")
     if not browser_mgr.cookie_pulls.token_valid(profile_id, token):
         raise HTTPException(status_code=403, detail="无效的运行令牌")
+    if raw.get("explicit_clear") is True:
+        db.clear_cookie_vault(profile_id)
+        return {"ok": True, "saved": 0, "cleared": True}
     raw_cookies = raw.get("cookies")
     if not isinstance(raw_cookies, list):
         return {"ok": True, "saved": 0}

@@ -200,6 +200,16 @@ export function ProfileTable({
                   <span className="truncate font-medium" title={profile.name}>
                     {profile.name}
                   </span>
+                  {(profile.google_account_count ?? 0) >= 2 && (
+                    <span
+                      className="shrink-0"
+                      title={`该浏览器同时登录了 ${profile.google_account_count} 个 Gmail 账号，共用同一 Google 会话袋极易连坐触发手机验证，建议一环境一账号`}
+                    >
+                      <Badge tone="danger" className="rounded-full">
+                        多号同窗 · {profile.google_account_count}
+                      </Badge>
+                    </span>
+                  )}
                   {nurseryBadge && (
                     <span className="shrink-0" title={nurseryBadge.detail}>
                       <Badge tone={nurseryBadge.tone}>
@@ -240,7 +250,7 @@ export function ProfileTable({
                     type="button"
                     disabled={isBusy}
                     onClick={() => setSwitchingProxy(profile)}
-                    title={running ? "免关窗实时切换代理（切完刷新网页即刻生效）" : "快速切换该环境的代理"}
+                    title="切换代理并同步 WebRTC / 时区指纹"
                     aria-label={`切换「${profile.name}」的代理`}
                     className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded border border-border bg-surface-2 px-1.5 text-[11px] font-medium text-fg-2 transition-colors hover:border-accent/50 hover:text-accent disabled:opacity-50"
                   >

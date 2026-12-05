@@ -150,8 +150,8 @@ function Editor({
           (payload.relay_id ?? null) !== (profile.relay_id ?? null));
       const editHint = !isEdit
         ? undefined
-        : proxyChanged && profile.status === "running" && Boolean(profile.proxy)
-          ? "代理已实时热切换，回浏览器刷新网页即刻走新代理；其余指纹参数需重开后生效。"
+        : proxyChanged && profile.status === "running"
+          ? "已同步新代理；若出口地区变化，窗口会自动重开并恢复标签页以对齐 WebRTC 与时区指纹。"
           : "已经打开的浏览器若修改了指纹参数，重新打开后会生效。";
       toast.show({ tone: "success", title: isEdit ? `已保存「${saved.name}」` : `已创建「${saved.name}」`, description: editHint });
       const savedHome = isNurseryProfile(saved) ? "/nursery" : "/profiles";

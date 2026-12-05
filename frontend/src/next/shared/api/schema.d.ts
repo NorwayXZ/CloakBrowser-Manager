@@ -1575,6 +1575,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/profiles/{profile_id}/switch-proxy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Switch Profile Proxy
+         * @description Switch a profile's proxy — prechecking losslessly and syncing browser fingerprint.
+         */
+        post: operations["switch_profile_proxy_api_profiles__profile_id__switch_proxy_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/profiles/{profile_id}/vault": {
         parameters: {
             query?: never;
@@ -2692,8 +2712,11 @@ export interface components {
             name: string;
             /** Pro */
             pro: boolean;
-            /** Profiles Count */
-            profiles_count?: number;
+            /**
+             * Profiles Count
+             * @default 0
+             */
+            profiles_count: number;
             /** Size Bytes */
             size_bytes: number;
             /** Version */
@@ -2843,8 +2866,6 @@ export interface components {
         LaunchResponse: {
             /** Browser Engine */
             browser_engine?: string | null;
-            /** Kernel Version */
-            kernel_version?: string | null;
             /** Cdp Url */
             cdp_url?: string | null;
             /** Display */
@@ -3239,6 +3260,8 @@ export interface components {
              * @default true
              */
             humanize: boolean;
+            /** Kernel Version */
+            kernel_version?: string | null;
             /** Launch Args */
             launch_args?: string[];
             /** Locale */
@@ -3352,8 +3375,6 @@ export interface components {
             auto_launch: boolean;
             /** Browser Engine */
             browser_engine?: string | null;
-            /** Kernel Version */
-            kernel_version?: string | null;
             /** Cdp Url */
             cdp_url?: string | null;
             /**
@@ -3396,6 +3417,11 @@ export interface components {
              * @default true
              */
             geoip: boolean;
+            /**
+             * Google Account Count
+             * @default 0
+             */
+            google_account_count: number;
             /** Gpu Renderer */
             gpu_renderer?: string | null;
             /** Gpu Vendor */
@@ -3407,6 +3433,11 @@ export interface components {
             group_name: string | null;
             /** Hardware Concurrency */
             hardware_concurrency?: number | null;
+            /**
+             * Has Google Session Binding
+             * @default false
+             */
+            has_google_session_binding: boolean;
             /**
              * Headless
              * @default false
@@ -3424,6 +3455,8 @@ export interface components {
             humanize: boolean;
             /** Id */
             id: string;
+            /** Kernel Version */
+            kernel_version?: string | null;
             /** Last Exit At */
             last_exit_at?: string | null;
             /** Last Exit Reason */
@@ -3540,8 +3573,6 @@ export interface components {
             } | null;
             /** Browser Engine */
             browser_engine?: string | null;
-            /** Kernel Version */
-            kernel_version?: string | null;
             /** Cdp Url */
             cdp_url?: string | null;
             /** Display */
@@ -3608,6 +3639,8 @@ export interface components {
             human_preset?: ("default" | "careful") | null;
             /** Humanize */
             humanize?: boolean | null;
+            /** Kernel Version */
+            kernel_version?: string | null;
             /** Launch Args */
             launch_args?: string[] | null;
             /** Locale */
@@ -3910,6 +3943,64 @@ export interface components {
              * @enum {string}
              */
             viewer_mode: "native-window" | "vnc";
+        };
+        /** SwitchProxyRequest */
+        SwitchProxyRequest: {
+            /** Proxy */
+            proxy?: string | null;
+            /**
+             * Proxy Connection Mode
+             * @default direct
+             * @enum {string}
+             */
+            proxy_connection_mode: "direct" | "relay";
+            /** Proxy Id */
+            proxy_id?: string | null;
+            /** Relay Id */
+            relay_id?: string | null;
+            /**
+             * Reset Identity
+             * @default false
+             */
+            reset_identity: boolean;
+        };
+        /** SwitchProxyResponse */
+        SwitchProxyResponse: {
+            /**
+             * Applied Live
+             * @default false
+             */
+            applied_live: boolean;
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            profile: components["schemas"]["ProfileResponse"];
+            /** Proxy Geo */
+            proxy_geo?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Region Changed
+             * @default false
+             */
+            region_changed: boolean;
+            /**
+             * Relaunched
+             * @default false
+             */
+            relaunched: boolean;
+            /**
+             * Requires Restart
+             * @default false
+             */
+            requires_restart: boolean;
+            /**
+             * Was Reset
+             * @default false
+             */
+            was_reset: boolean;
         };
         /** TagCreate */
         TagCreate: {
@@ -6893,6 +6984,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    switch_profile_proxy_api_profiles__profile_id__switch_proxy_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                profile_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SwitchProxyRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SwitchProxyResponse"];
                 };
             };
             /** @description Validation Error */

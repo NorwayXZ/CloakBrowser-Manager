@@ -1,5 +1,5 @@
 import { AlertTriangle, CheckCircle2, Info, XCircle } from "lucide-react";
-import { Badge, Button, Dialog } from "../../ui";
+import { Badge, Banner, Button, Dialog } from "../../ui";
 import { cn } from "../../shared/lib/cn";
 import type { Preflight, PreflightIssue, Profile } from "./types";
 
@@ -23,15 +23,26 @@ function IssueIcon({ severity }: { severity: PreflightIssue["severity"] }) {
 
 export function PreflightDialog({
   entries,
+  runningConflict,
   onCancel,
   onConfirm,
+  onRelayConfirm,
 }: {
   entries: PreflightEntry[];
+  runningConflict?: Profile[];
   onCancel: () => void;
   onConfirm: () => void;
+  onRelayConfirm?: () => void;
 }) {
   const blocked = entries.some((entry) => !entry.result.can_launch);
   const warnings = entries.reduce((sum, entry) => sum + entry.result.issues.filter((issue) => issue.severity === "warning").length, 0);
+  const hasRelay = Boolean(runningConflict && runningConflict.length > 0 && onRelayConfirm);
+  const relayLabel =
+    runningConflict && runningConflict.length > 1
+      ? `先关闭当前运行的 ${runningConflict.length} 个窗口并打开`
+      : runningConflict && runningConflict[0]
+        ? `先关闭「${runningConflict[0].name}」并接力打开`
+        : "";
   const summary = blocked
     ? "有环境无法启动，请先修改它的配置。"
     : warnings
@@ -48,16 +59,32 @@ export function PreflightDialog({
       footer={
         <div className="flex w-full flex-wrap items-center justify-between gap-3">
           <span className={cn("text-sm", blocked ? "text-danger" : "text-fg-2")}>{summary}</span>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <Button onClick={onCancel}>取消</Button>
-            <Button variant="primary" disabled={blocked} onClick={onConfirm} autoFocus={!blocked}>
+            <Button
+              variant={hasRelay ? "secondary" : "primary"}
+              disabled={blocked}
+              onClick={onConfirm}
+              autoFocus={!blocked && !hasRelay}
+            >
               继续启动
             </Button>
+            {hasRelay && (
+              <Button variant="primary" disabled={blocked} onClick={onRelayConfirm} autoFocus={!blocked}>
+                {relayLabel}
+              </Button>
+            )}
           </div>
         </div>
       }
     >
       <div className="flex flex-col gap-3">
+        {hasRelay && runningConflict && (
+          <Banner tone="warning" title="检测到已有防检测窗口正在运行">
+            当前正在运行：{runningConflict.map((item) => `「${item.name}」`).join("、")}。免费版同时仅支持 1 个防检测窗口，推荐使用下方
+            <strong>「{relayLabel}」</strong>一键关旧开新，避免把多个账号挤进同一窗口触发关联手机验证。
+          </Banner>
+        )}
         {entries.map(({ profile, result }) => {
           const caps = result.capabilities as Record<string, unknown>;
           const status = STATUS[result.status];

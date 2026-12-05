@@ -248,21 +248,29 @@ async def test_socks5_proxy_switch_hot_swaps_upstream_and_drops_keepalive() -> N
 
 
 @pytest.mark.asyncio
-async def test_switch_profile_proxy_api_hot_swaps_running_browser_and_keeps_old_on_dead_proxy(
+async def test_switch_profile_proxy_api_prechecks_dead_proxy_live_swaps_same_exit_and_relaunches_on_drift(
     tmp_db, monkeypatch
 ) -> None:
     import httpx
+    from pathlib import Path
     from unittest.mock import AsyncMock
     from backend import database as db
     from backend import main
-    from backend.browser_manager import RunningProfile
+    from backend.browser_manager import BrowserManager, RunningProfile
     from backend.proxy_probe import ProbeResult
 
     hk_proxy = "socks5://hk:pass@198.51.100.10:1080"
+    hk_same_ip_proxy = "socks5://hk2:pass2@198.51.100.11:1080"
     sg_proxy = "socks5://sg:pass@203.0.113.88:1080"
     dead_proxy = "socks5://dead:pass@192.0.2.99:1080"
 
-    created = db.create_profile(name="Live Swap Profile", proxy=hk_proxy)
+    created = db.create_profile(
+        name="Live Swap Profile",
+        proxy=hk_proxy,
+        geoip=True,
+        timezone="Asia/Hong_Kong",
+        locale="zh-HK",
+    )
     pid = created["id"]
 
     switch = Socks5ProxySwitch(hk_proxy)
@@ -273,11 +281,49 @@ async def test_switch_profile_proxy_api_hot_swaps_running_browser_and_keeps_old_
             return ProbeResult(ok=False, stage="connect", message="连接超时", seconds=0.05)
         return ProbeResult(ok=True, stage="done", message="ok", seconds=0.02)
 
+    next_geo_payload = {
+        "ip": "198.51.100.10",
+        "country": "Hong Kong",
+        "country_code": "HK",
+        "timezone": "Asia/Hong_Kong",
+        "suggested_locale": "zh-HK",
+    }
+
+    async def fake_geo(_proxy_url):
+        return dict(next_geo_payload)
+
     monkeypatch.setattr("backend.browser_manager.probe_proxy", fake_probe)
-    monkeypatch.setattr(
-        "backend.browser_manager.fetch_proxy_geo",
-        AsyncMock(return_value={"ip": "203.0.113.88", "country": "Singapore", "country_code": "SG", "timezone": "Asia/Singapore"}),
-    )
+    monkeypatch.setattr("backend.browser_manager.fetch_proxy_geo", fake_geo)
+
+    events: list[str] = []
+
+    async def tracking_stop(profile_id: str, reason: str = "用户关闭", *, profile_closed: bool = False):
+        events.append(f"stop:{reason}")
+        await BrowserManager.stop(main.browser_mgr, profile_id, reason=reason, profile_closed=profile_closed)
+
+    async def fake_launch(profile_dict: dict, launch_mode: str = "manual", *, headless=None, is_relaunch: bool = False):
+        # Verify old seat was already freed before launch() is called!
+        assert profile_dict["id"] not in main.browser_mgr.running
+        events.append(f"launch:{launch_mode}:relaunch={is_relaunch}:proxy={profile_dict.get('proxy')}")
+        new_running = RunningProfile(
+            profile_id=profile_dict["id"],
+            context=None,
+            cdp_port=None,
+            display=None,
+            ws_port=None,
+            browser_engine="cloakbrowser",
+            launch_mode=launch_mode,
+            headless=bool(headless),
+            effective_timezone=next_geo_payload["timezone"],
+            effective_locale=next_geo_payload["suggested_locale"],
+            proxy_switch=None,
+            proxy_geo={**next_geo_payload, "connection_mode": "proxy"},
+        )
+        main.browser_mgr.running[profile_dict["id"]] = new_running
+        return new_running
+
+    monkeypatch.setattr(main.browser_mgr, "stop", tracking_stop)
+    monkeypatch.setattr(main.browser_mgr, "launch", fake_launch)
 
     running = RunningProfile(
         profile_id=pid,
@@ -287,8 +333,17 @@ async def test_switch_profile_proxy_api_hot_swaps_running_browser_and_keeps_old_
         ws_port=None,
         browser_engine="cloakbrowser",
         launch_mode="manual",
+        effective_timezone="Asia/Hong_Kong",
+        effective_locale="zh-HK",
         proxy_switch=switch,
-        proxy_geo={"ip": "198.51.100.10", "country": "Hong Kong", "country_code": "HK", "connection_mode": "proxy"},
+        proxy_geo={
+            "ip": "198.51.100.10",
+            "country": "Hong Kong",
+            "country_code": "HK",
+            "timezone": "Asia/Hong_Kong",
+            "suggested_locale": "zh-HK",
+            "connection_mode": "proxy",
+        },
     )
     main.browser_mgr.running[pid] = running
     try:
@@ -296,22 +351,110 @@ async def test_switch_profile_proxy_api_hot_swaps_running_browser_and_keeps_old_
             transport=httpx.ASGITransport(app=main.app),
             base_url="http://127.0.0.1:8080",
         ) as client:
-            # Dead proxy fails with 400 and preserves both the live tunnel and stored profile
+            # 1. Dead proxy fails with 400 and preserves running window, live tunnel, and stored profile
             bad_res = await client.post(f"/api/profiles/{pid}/switch-proxy", json={"proxy": dead_proxy})
             assert bad_res.status_code == 400
             assert switch.upstream_url == hk_proxy
             assert db.get_profile(pid)["proxy"] == hk_proxy
+            assert events == []
 
-            # Reachable Singapore proxy hot-swaps live without closing the browser
+            # 2. Same exit IP + same timezone + same locale -> live tunnel swap without relaunch
+            same_res = await client.post(f"/api/profiles/{pid}/switch-proxy", json={"proxy": hk_same_ip_proxy})
+            assert same_res.status_code == 200
+            same_body = same_res.json()
+            assert same_body["applied_live"] is True
+            assert same_body["relaunched"] is False
+            assert same_body["was_reset"] is False
+            assert same_body["region_changed"] is False
+            assert same_body["requires_restart"] is False
+            assert switch.upstream_url == hk_same_ip_proxy
+            assert events == []
+
+            # 3. Cross-country / different exit IP (HK -> SG) -> stops first (frees seat) and relaunches!
+            next_geo_payload.update({
+                "ip": "203.0.113.88",
+                "country": "Singapore",
+                "country_code": "SG",
+                "timezone": "Asia/Singapore",
+                "suggested_locale": "en-SG",
+            })
             ok_res = await client.post(f"/api/profiles/{pid}/switch-proxy", json={"proxy": sg_proxy})
             assert ok_res.status_code == 200
             body = ok_res.json()
-            assert body["applied_live"] is True
+            assert body["applied_live"] is False
+            assert body["relaunched"] is True
+            assert body["was_reset"] is False
+            assert body["region_changed"] is True
             assert body["requires_restart"] is False
             assert body["proxy_geo"]["country_code"] == "SG"
             assert body["profile"]["proxy"] == sg_proxy
             assert body["profile"]["proxy_geo"]["ip"] == "203.0.113.88"
-            assert switch.upstream_url == sg_proxy
+            assert body["profile"]["timezone"] == "Asia/Singapore"
+            assert events == [
+                "stop:切换代理并同步浏览器指纹",
+                f"launch:manual:relaunch=True:proxy={sg_proxy}",
+            ]
+
+            # 4. Running WITHOUT proxy_switch (e.g. started direct) + reset_identity=True -> wipes data, rotates seed, relaunches!
+            events.clear()
+            data_dir = Path(db.get_profile(pid)["user_data_dir"])
+            marker = data_dir / "Default" / "Cookies"
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_bytes(b"old-cookies")
+            db.save_cookie_vault(pid, '[{"name":"LSID","value":"old","domain":"accounts.google.com"}]')
+            old_seed = db.get_profile(pid)["fingerprint_seed"]
+
+            next_geo_payload.update({
+                "ip": "96.250.10.55",
+                "country": "United States",
+                "country_code": "US",
+                "timezone": "America/New_York",
+                "suggested_locale": "en-US",
+            })
+            us_proxy = "socks5://us:pass@198.51.100.55:1080"
+            reset_res = await client.post(
+                f"/api/profiles/{pid}/switch-proxy",
+                json={"proxy": us_proxy, "reset_identity": True},
+            )
+            assert reset_res.status_code == 200
+            rbody = reset_res.json()
+            assert rbody["applied_live"] is False
+            assert rbody["relaunched"] is True
+            assert rbody["was_reset"] is True
+            assert rbody["region_changed"] is True
+            assert rbody["requires_restart"] is False
+            assert rbody["profile"]["fingerprint_seed"] != old_seed
+            assert rbody["profile"]["proxy"] == us_proxy
+            assert not marker.exists()
+            assert db.get_cookie_vault(pid) is None
+            assert events == [
+                "stop:切换代理并同步浏览器指纹",
+                f"launch:manual:relaunch=False:proxy={us_proxy}",
+            ]
+
+            # 5. Stopped profile with reset_identity=True -> wipes data, clears vault, rotates seed without launching
+            main.browser_mgr.running.pop(pid, None)
+            events.clear()
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_bytes(b"stopped-stale")
+            db.save_cookie_vault(pid, '[{"name":"SID","value":"stale","domain":".google.com"}]')
+            seed_before = db.get_profile(pid)["fingerprint_seed"]
+
+            stopped_res = await client.post(
+                f"/api/profiles/{pid}/switch-proxy",
+                json={"proxy": hk_proxy, "reset_identity": True},
+            )
+            assert stopped_res.status_code == 200
+            sbody = stopped_res.json()
+            assert sbody["applied_live"] is False
+            assert sbody["relaunched"] is False
+            assert sbody["was_reset"] is True
+            assert sbody["requires_restart"] is False
+            assert sbody["profile"]["fingerprint_seed"] != seed_before
+            assert sbody["profile"]["proxy"] == hk_proxy
+            assert not marker.exists()
+            assert db.get_cookie_vault(pid) is None
+            assert events == []
     finally:
         main.browser_mgr.running.pop(pid, None)
         await switch.close()

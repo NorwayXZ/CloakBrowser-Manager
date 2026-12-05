@@ -425,7 +425,7 @@ def test_export_endpoint_surfaces_the_readable_error(app_client: TestClient, sam
     assert "普通模式" in resp.json()["detail"]
 
 
-def test_cookie_vault_autosave_encrypts_persistent_cookies_and_clears_on_reset(
+def test_cookie_vault_autosave_bootstrap_and_explicit_clear(
     app_client: TestClient, sample_profile
 ):
     from pathlib import Path
@@ -435,13 +435,18 @@ def test_cookie_vault_autosave_encrypts_persistent_cookies_and_clears_on_reset(
     profile_id = sample_profile["id"]
     token = main.browser_mgr.cookie_pulls.register_token(profile_id)
     try:
-        # Bad token rejected
+        # Bad token rejected on both /autosave and /bootstrap
         bad = app_client.post(
             f"/ext/cookie-pull/{profile_id}/autosave",
             headers={"X-Profile-Token": "wrong", "X-Forwarded-For": "127.0.0.1"},
             json={"cookies": EXTENSION_COOKIES},
         )
         assert bad.status_code == 403
+        bad_boot = app_client.get(
+            f"/ext/cookie-pull/{profile_id}/bootstrap",
+            headers={"X-Profile-Token": "wrong", "X-Forwarded-For": "127.0.0.1"},
+        )
+        assert bad_boot.status_code == 403
 
         # Valid token stores only persistent cookies (filtering session cookies)
         ok = app_client.post(
@@ -452,21 +457,242 @@ def test_cookie_vault_autosave_encrypts_persistent_cookies_and_clears_on_reset(
         assert ok.status_code == 200
         vault_raw = db.get_cookie_vault(profile_id)
         assert vault_raw is not None
-        assert "SID" in vault_raw or "google" in vault_raw or len(vault_raw) > 2
+        assert SECRET_VALUE in vault_raw
 
-        # Next launch embeds VAULT_COOKIES into the local extension worker
+        # Next launch writes runtime_config.json + static service_worker.js (zero plaintext cookies on disk)
         ext_dir = _sync_cookie_import_extension(
             Path(sample_profile["user_data_dir"]),
-            None,
-            pull_config={"apiBase": "http://127.0.0.1:8080", "profileId": profile_id, "token": token},
+            json.dumps([{"name": "__Host-GAPS", "value": "gaps-val", "domain": "accounts.google.com", "path": "/", "secure": True, "hostOnly": True}]),
+            pull_config={
+                "apiBase": "http://127.0.0.1:8080",
+                "profileId": profile_id,
+                "token": token,
+                "portableCookies": True,
+            },
             vault_raw=vault_raw,
+            cookie_pulls=main.browser_mgr.cookie_pulls,
         )
         assert ext_dir is not None
+        assert not (ext_dir / "cookies.json").exists()
         worker_js = (ext_dir / "service_worker.js").read_text(encoding="utf-8")
-        assert "const VAULT_COOKIES = [" in worker_js
-        assert "/autosave" in worker_js
+        assert token not in worker_js
+        assert SECRET_VALUE not in worker_js
+        assert "gaps-val" not in worker_js
+        assert "VAULT_COOKIES" not in worker_js
+        assert 'chrome.runtime.getURL("runtime_config.json")' in worker_js
+
+        runtime_cfg = json.loads((ext_dir / "runtime_config.json").read_text(encoding="utf-8"))
+        assert runtime_cfg == {
+            "apiBase": "http://127.0.0.1:8080",
+            "profileId": profile_id,
+            "token": token,
+            "portableCookies": True,
+        }
+
+        # /bootstrap serves in-memory payload ONCE, then empties on repeat read
+        boot1 = app_client.get(
+            f"/ext/cookie-pull/{profile_id}/bootstrap",
+            headers={"X-Profile-Token": token, "X-Forwarded-For": "127.0.0.1"},
+        )
+        assert boot1.status_code == 200
+        boot1_data = boot1.json()
+        assert boot1_data["cookies_payload"]["cookies"][0]["name"] == "__Host-GAPS"
+        assert boot1_data["vault_cookies"][0]["value"] == SECRET_VALUE
+
+        boot2 = app_client.get(
+            f"/ext/cookie-pull/{profile_id}/bootstrap",
+            headers={"X-Profile-Token": token, "X-Forwarded-For": "127.0.0.1"},
+        )
+        assert boot2.status_code == 200
+        assert boot2.json() == {"cookies_payload": None, "vault_cookies": []}
+
+        # Explicit user cookie clear wipes Cookie Vault so zombie LSID/__Host-GAPS cannot return
+        cleared = app_client.post(
+            f"/ext/cookie-pull/{profile_id}/autosave",
+            headers={"X-Profile-Token": token, "X-Forwarded-For": "127.0.0.1"},
+            json={"cookies": [], "explicit_clear": True},
+        )
+        assert cleared.status_code == 200
+        assert cleared.json()["cleared"] is True
+        assert db.get_cookie_vault(profile_id) is None
     finally:
         main.browser_mgr.cookie_pulls.drop(profile_id)
 
-    db.clear_cookie_vault(profile_id)
-    assert db.get_cookie_vault(profile_id) is None
+
+def test_cookie_importer_worker_js_handles_403_circuit_breaker_and_explicit_clear_in_node(tmp_path):
+    import shutil
+    import subprocess
+    from backend.browser_manager import COOKIE_IMPORTER_WORKER_JS
+
+    if shutil.which("node") is None:
+        pytest.skip("needs Node.js")
+
+    harness = r"""
+const vm = require("node:vm");
+const workerCode = process.env.WORKER_CODE;
+const scenario = process.env.SCENARIO;
+
+const listeners = {};
+const calls = [];
+let runtimeConfig = JSON.parse(process.env.INITIAL_CONFIG);
+let liveCookies = JSON.parse(process.env.INITIAL_LIVE_COOKIES);
+const setCalls = [];
+const storage = {};
+
+const chrome = {
+  runtime: {
+    getURL: (p) => `chrome-extension://ext/${p}`,
+    onInstalled: { addListener: (fn) => { listeners.onInstalled = fn; } },
+    onStartup: { addListener: (fn) => { listeners.onStartup = fn; } },
+  },
+  storage: {
+    local: {
+      get: async (k) => ({ [k]: storage[k] }),
+      set: async (obj) => Object.assign(storage, obj),
+    },
+  },
+  cookies: {
+    getAll: async () => liveCookies,
+    set: async (details) => { setCalls.push(details); return details; },
+    onChanged: { addListener: (fn) => { listeners.onChanged = fn; } },
+  },
+  alarms: {
+    create: () => {},
+    onAlarm: { addListener: () => {} },
+  },
+};
+
+const pendingTimers = [];
+let autosave403Count = 0;
+
+const fetchMock = async (url, opts = {}) => {
+  if (url === "chrome-extension://ext/runtime_config.json") {
+    return { ok: true, status: 200, json: async () => runtimeConfig };
+  }
+  calls.push({ url, method: opts.method || "GET", headers: opts.headers || {}, body: opts.body ? JSON.parse(opts.body) : null });
+  if (url.endsWith("/bootstrap")) {
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        cookies_payload: null,
+        vault_cookies: scenario === "restore_host" ? [
+          { name: "__Host-GAPS", value: "v1", domain: "accounts.google.com", path: "/", secure: true, hostOnly: true, expirationDate: 1999999999 }
+        ] : [],
+      }),
+    };
+  }
+  if (url.endsWith("/pending")) {
+    return { ok: true, status: 200, json: async () => ({ request_id: null }) };
+  }
+  if (url.endsWith("/autosave")) {
+    if (scenario === "storm_403") {
+      autosave403Count += 1;
+      return { ok: false, status: 403, json: async () => ({}) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  }
+  return { ok: false, status: 404 };
+};
+
+const ctx = vm.createContext({
+  chrome,
+  fetch: fetchMock,
+  JSON, Promise, Date, Array, Number, Boolean, String, encodeURIComponent,
+  setTimeout: (fn, ms) => {
+    // Do not auto-run recursive 4000ms poll loop infinitely
+    if (ms === 4000) return 1;
+    pendingTimers.push(fn);
+    return pendingTimers.length;
+  },
+  clearTimeout: () => {},
+});
+
+vm.runInContext(workerCode, ctx);
+
+(async () => {
+  const flush = async () => {
+    for (let i = 0; i < 15; i++) {
+      const fns = pendingTimers.splice(0);
+      for (const fn of fns) fn();
+      await new Promise((r) => setImmediate(r));
+    }
+  };
+  await flush();
+
+  if (scenario === "portable_false_explicit_clear") {
+    // Normal rotation when portableCookies=false -> must NOT call /autosave
+    listeners.onChanged({ removed: false, cause: "overwrite" });
+    await flush();
+    const beforeClear = calls.filter((c) => c.url.endsWith("/autosave")).length;
+
+    // Explicit clear emptying persistent cookies -> MUST send explicit_clear: true
+    liveCookies = [];
+    listeners.onChanged({ removed: true, cause: "explicit" });
+    await flush();
+    const autosaves = calls.filter((c) => c.url.endsWith("/autosave"));
+    process.stdout.write(JSON.stringify({ beforeClear, autosaves }));
+  } else if (scenario === "storm_403") {
+    // Trigger 10 cookie changes after 403 -> circuit breaker must stop autosave!
+    for (let i = 0; i < 10; i++) {
+      listeners.onChanged({ removed: false, cause: "overwrite" });
+      await flush();
+    }
+    const autosaves = calls.filter((c) => c.url.endsWith("/autosave"));
+    process.stdout.write(JSON.stringify({ autosaveCount: autosaves.length }));
+  } else if (scenario === "restore_host") {
+    process.stdout.write(JSON.stringify({ setCalls }));
+  }
+})();
+"""
+    base_env = {
+        **dict(__import__("os").environ),
+        "WORKER_CODE": COOKIE_IMPORTER_WORKER_JS,
+    }
+
+    # Scenario A: portableCookies=false skips background autosaves, but sends explicit_clear when cleared
+    res_a = subprocess.run(
+        ["node", "-e", harness],
+        env={
+            **base_env,
+            "SCENARIO": "portable_false_explicit_clear",
+            "INITIAL_CONFIG": json.dumps({"apiBase": "http://127.0.0.1:8080", "profileId": "p1", "token": "t1", "portableCookies": False}),
+            "INITIAL_LIVE_COOKIES": json.dumps([{"name": "SID", "value": "x", "session": False, "expirationDate": 1999999999}]),
+        },
+        capture_output=True, text=True, check=True, timeout=15,
+    )
+    out_a = json.loads(res_a.stdout)
+    assert out_a["beforeClear"] == 0
+    assert len(out_a["autosaves"]) == 1
+    assert out_a["autosaves"][0]["body"] == {"cookies": [], "explicit_clear": True}
+
+    # Scenario B: 403 trips autosaveDisabled circuit breaker immediately (no 10,000x 403 storm)
+    res_b = subprocess.run(
+        ["node", "-e", harness],
+        env={
+            **base_env,
+            "SCENARIO": "storm_403",
+            "INITIAL_CONFIG": json.dumps({"apiBase": "http://127.0.0.1:8080", "profileId": "p1", "token": "stale", "portableCookies": True}),
+            "INITIAL_LIVE_COOKIES": json.dumps([{"name": "SID", "value": "x", "session": False, "expirationDate": 1999999999}]),
+        },
+        capture_output=True, text=True, check=True, timeout=15,
+    )
+    out_b = json.loads(res_b.stdout)
+    assert out_b["autosaveCount"] == 1
+
+    # Scenario C: __Host-GAPS restored without domain attribute
+    res_c = subprocess.run(
+        ["node", "-e", harness],
+        env={
+            **base_env,
+            "SCENARIO": "restore_host",
+            "INITIAL_CONFIG": json.dumps({"apiBase": "http://127.0.0.1:8080", "profileId": "p1", "token": "t1", "portableCookies": True}),
+            "INITIAL_LIVE_COOKIES": json.dumps([]),
+        },
+        capture_output=True, text=True, check=True, timeout=15,
+    )
+    out_c = json.loads(res_c.stdout)
+    assert len(out_c["setCalls"]) == 1
+    assert out_c["setCalls"][0]["name"] == "__Host-GAPS"
+    assert out_c["setCalls"][0]["url"] == "https://accounts.google.com/"
+    assert "domain" not in out_c["setCalls"][0]

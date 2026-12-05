@@ -633,7 +633,9 @@ async def test_manual_launch_adds_profile_local_cookie_importer(monkeypatch, tmp
     args = manual_launch.call_args.kwargs["args"]
     importer_args = [arg for arg in args if arg.startswith("--load-extension=")]
     assert len(importer_args) == 1
-    assert (tmp_path / "profile-1" / "manager-cookie-importer" / "cookies.json").exists()
+    ext_dir = tmp_path / "profile-1" / "manager-cookie-importer"
+    assert (ext_dir / "runtime_config.json").exists()
+    assert not (ext_dir / "cookies.json").exists()
 
 
 @pytest.mark.asyncio
@@ -1228,36 +1230,59 @@ async def test_native_manual_launch_passes_profile_window_size(monkeypatch, tmp_
     }
 
 
-def test_cookie_import_extension_is_profile_local_and_hash_stable(tmp_path: Path):
+def test_cookie_import_extension_is_profile_local_and_static_without_plaintext_cookies(tmp_path: Path):
+    from backend.cookie_pull import CookiePullChannel
+
     raw = json.dumps([{
         "name": "sid",
-        "value": "secret",
+        "value": "secret-cookie-val",
         "domain": ".example.com",
         "path": "/",
         "hostOnly": True,
         "secure": True,
         "httpOnly": True,
     }])
-    extension = _sync_cookie_import_extension(tmp_path, raw)
+    channel = CookiePullChannel()
+    token = channel.register_token("p1")
+    pull_config = {
+        "apiBase": "http://127.0.0.1:8080",
+        "profileId": "p1",
+        "token": token,
+        "portableCookies": True,
+    }
+    # Pre-seed a legacy plaintext cookies.json to ensure upgrade wipes it
+    legacy_dir = tmp_path / "manager-cookie-importer"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "cookies.json").write_text('{"legacy":true}')
+
+    extension = _sync_cookie_import_extension(
+        tmp_path, raw, pull_config=pull_config, cookie_pulls=channel
+    )
 
     assert extension == tmp_path / "manager-cookie-importer"
+    assert not (extension / "cookies.json").exists()
     manifest = json.loads((extension / "manifest.json").read_text())
     assert manifest["permissions"] == ["cookies", "storage", "alarms"]
-    assert manifest["version"] == "2.0.0"
-    payload = json.loads((extension / "cookies.json").read_text())
-    assert payload["cookies"][0]["name"] == "sid"
-    assert payload["cookies"][0]["hostOnly"] is True
+    assert manifest["version"] == "2.1.0"
+    runtime_cfg = json.loads((extension / "runtime_config.json").read_text())
+    assert runtime_cfg == pull_config
+
     worker = (extension / "service_worker.js").read_text()
     assert "chrome.cookies.set" in worker
-    assert payload["hash"] in worker
-    assert '"hostOnly":true' in worker
+    assert token not in worker
+    assert "secret-cookie-val" not in worker
+
+    bootstrap = channel.consume_bootstrap("p1", token)
+    assert bootstrap is not None
+    assert bootstrap["cookies_payload"]["cookies"][0]["name"] == "sid"
+    assert bootstrap["cookies_payload"]["cookies"][0]["hostOnly"] is True
 
     args = ["--load-extension=/tmp/existing"]
     _append_unpacked_extension_arg(args, extension)
     assert args[0].endswith(f",{extension}")
-    unchanged = (extension / "cookies.json").read_text()
-    _sync_cookie_import_extension(tmp_path, raw)
-    assert (extension / "cookies.json").read_text() == unchanged
+    unchanged_worker = (extension / "service_worker.js").read_text()
+    _sync_cookie_import_extension(tmp_path, raw, pull_config={**pull_config, "token": "tok-next"})
+    assert (extension / "service_worker.js").read_text() == unchanged_worker
 
 
 def test_cookie_extension_without_cookies_or_pull_config_is_removed(tmp_path: Path):
@@ -1276,13 +1301,16 @@ def test_cookie_extension_with_pull_config_answers_pull_requests(tmp_path: Path)
     extension = _sync_cookie_import_extension(tmp_path, None, pull_config=pull_config)
 
     assert extension == tmp_path / "manager-cookie-importer"
-    payload = json.loads((extension / "cookies.json").read_text())
-    assert payload["cookies"] == []
+    assert not (extension / "cookies.json").exists()
+    runtime_cfg = json.loads((extension / "runtime_config.json").read_text())
+    assert runtime_cfg["token"] == "tok-123"
+    assert runtime_cfg["portableCookies"] is False
     worker = (extension / "service_worker.js").read_text()
     assert "chrome.cookies.set" in worker  # one-time import still there
     assert "chrome.cookies.getAll" in worker
     assert "/ext/cookie-pull/" in worker
-    assert "tok-123" in worker
+    assert "tok-123" not in worker
+    assert 'chrome.runtime.getURL("runtime_config.json")' in worker
     assert "alarms" in json.loads((extension / "manifest.json").read_text())["permissions"]
 
 
@@ -2007,4 +2035,182 @@ async def test_vnc_debug_launch_keeps_the_clipboard_helper(monkeypatch, tmp_path
     await manager.launch(_launch_profile(tmp_path), launch_mode="debug")
 
     scripts = [call.args[0] for call in context.add_init_script.await_args_list]
-    assert any("__clipboardText" in script for script in scripts)
+    assert any("__clipboardText" in script for call_script in [scripts] for script in call_script)
+
+
+def test_cookies_for_playwright_preserves_host_prefix_without_domain():
+    from backend.browser_manager import _cookies_for_playwright
+
+    raw = json.dumps([
+        {
+            "name": "__Host-GAPS",
+            "value": "gaps-secret",
+            "domain": "accounts.google.com",
+            "path": "/v3",
+            "secure": False,
+            "httpOnly": True,
+            "hostOnly": False,
+            "sameSite": "lax",
+            "expirationDate": 1900000000,
+        },
+        {
+            "name": "LSID",
+            "value": "lsid-secret",
+            "domain": "accounts.google.com",
+            "path": "/",
+            "secure": True,
+            "httpOnly": True,
+            "hostOnly": True,
+        },
+        {
+            "name": "SID",
+            "value": "sid-secret",
+            "domain": ".google.com",
+            "path": "/",
+            "secure": True,
+            "httpOnly": False,
+            "hostOnly": False,
+            "sameSite": "no_restriction",
+        },
+    ])
+    formatted = _cookies_for_playwright(raw)
+    assert len(formatted) == 3
+
+    gaps, lsid, sid = formatted
+    assert gaps["url"] == "https://accounts.google.com/"
+    assert gaps["secure"] is True
+    assert "domain" not in gaps
+    assert "path" not in gaps
+    assert "hostOnly" not in gaps
+
+    assert lsid["url"] == "https://accounts.google.com/"
+    assert "domain" not in lsid
+    assert "path" not in lsid
+
+    assert sid["domain"] == ".google.com"
+    assert sid["path"] == "/"
+    assert "url" not in sid
+    assert sid["sameSite"] == "None"
+    assert sid["secure"] is True
+
+
+@pytest.mark.asyncio
+async def test_relaunch_skips_duplicate_start_page_when_session_restorable(monkeypatch, tmp_path: Path):
+    from backend import browser_manager as module
+
+    user_data_dir = tmp_path / "profile-1"
+    sessions_dir = user_data_dir / "Default" / "Sessions"
+    sessions_dir.mkdir(parents=True)
+    (sessions_dir / "Session_1").write_bytes(b"restorable")
+
+    manager = BrowserManager(RuntimeConfig("macos", "native", "native-window", tmp_path))
+    manual_launch = MagicMock(return_value=MagicMock())
+    monkeypatch.setattr(module, "_launch_cloakbrowser_manual_process", manual_launch)
+    monkeypatch.setattr(manager, "_watch_process", AsyncMock())
+
+    await manager.launch(
+        {**_launch_profile(tmp_path), "user_data_dir": str(user_data_dir)},
+        is_relaunch=True,
+    )
+    assert manual_launch.call_args.kwargs["start_urls"] == []
+
+
+@pytest.mark.asyncio
+async def test_cloakbrowser_proxied_launch_syncs_webrtc_policy_and_falls_back_to_cached_geo(
+    monkeypatch, tmp_path: Path
+):
+    from backend import browser_manager as module
+
+    manager = BrowserManager(NATIVE_RUNTIME)
+    manual_launch = MagicMock(return_value=MagicMock())
+    monkeypatch.setattr(module, "_launch_cloakbrowser_manual_process", manual_launch)
+    monkeypatch.setattr(manager, "_watch_process", AsyncMock())
+
+    # Note: autouse _disable_live_geo_lookups raises RuntimeError on fetch_proxy_geo!
+    profile = {
+        **_launch_profile(tmp_path),
+        "proxy": "socks5://127.0.0.1:1080",
+        "geoip": True,
+        "proxy_geo": {
+            "ip": "96.250.88.99",
+            "country_code": "US",
+            "timezone": "America/New_York",
+            "suggested_locale": "en-US",
+            "connection_mode": "proxy",
+        },
+    }
+    running = await manager.launch(profile)
+    try:
+        args = manual_launch.call_args.kwargs["args"]
+        assert "--fingerprint-webrtc-ip=96.250.88.99" in args
+        assert "--fingerprint-timezone=America/New_York" in args
+        assert "--fingerprint-locale=en-US" in args
+        assert running.effective_timezone == "America/New_York"
+        assert running.effective_locale == "en-US"
+
+        prefs = json.loads((tmp_path / "profile-1" / "Default" / "Preferences").read_text(encoding="utf-8"))
+        assert prefs["webrtc"]["ip_handling_policy"] == "disable_non_proxied_udp"
+        assert prefs["webrtc"]["nonproxied_udp_enabled"] is False
+    finally:
+        await manager.stop("profile-1")
+
+
+@pytest.mark.asyncio
+async def test_cdp_vault_restore_requires_on_disk_history_or_kernel_migration_and_preserves_host_cookies(
+    monkeypatch, tmp_db: Path
+):
+    import sqlite3
+    from backend import browser_manager as module
+    from backend import database as db
+
+    profile = db.create_profile(name="Vault Guard", browser_engine="cloakbrowser", platform="windows")
+    pid = profile["id"]
+    user_data_dir = Path(profile["user_data_dir"])
+    db.save_cookie_vault(
+        pid,
+        json.dumps([
+            {
+                "name": "__Host-GAPS",
+                "value": "vault-gaps",
+                "domain": "accounts.google.com",
+                "path": "/",
+                "secure": True,
+                "httpOnly": True,
+                "hostOnly": True,
+                "expirationDate": 1999999999,
+            }
+        ]),
+    )
+
+    context = MagicMock(pages=[])
+    context.add_init_script = AsyncMock()
+    context.cookies = AsyncMock(return_value=[])
+    context.add_cookies = AsyncMock()
+    context.close = AsyncMock()
+
+    manager = BrowserManager(RuntimeConfig("windows", "native", "native-window", tmp_db))
+    manager._wait_for_cdp = AsyncMock()
+    monkeypatch.setattr(module, "launch_persistent_context_async", AsyncMock(return_value=context))
+
+    # 1. No Default/Cookies on disk and no kernel migration -> vault MUST NOT resurrect cleared cookies!
+    await manager.launch(profile, launch_mode="debug")
+    context.add_cookies.assert_not_awaited()
+    await manager.stop(pid)
+
+    # 2. Default/Cookies has persistent rows on disk while live browser decrypted 0 -> restores __Host-GAPS via url=
+    cookies_db = user_data_dir / "Default" / "Cookies"
+    cookies_db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(cookies_db))
+    conn.execute("CREATE TABLE cookies (host_key TEXT, name TEXT, path TEXT, is_persistent INTEGER, expires_utc INTEGER)")
+    conn.execute("INSERT INTO cookies VALUES ('accounts.google.com', '__Host-GAPS', '/', 1, 13400000000000000)")
+    conn.commit()
+    conn.close()
+
+    await manager.launch(profile, launch_mode="debug")
+    context.add_cookies.assert_awaited_once()
+    added = context.add_cookies.await_args.args[0]
+    assert len(added) == 1
+    assert added[0]["name"] == "__Host-GAPS"
+    assert added[0]["url"] == "https://accounts.google.com/"
+    assert "domain" not in added[0]
+    await manager.stop(pid)
