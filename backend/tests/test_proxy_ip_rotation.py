@@ -310,3 +310,25 @@ async def test_refresh_timeout_still_verifies_new_ip_and_recheck_updates_profile
     saved_profile=db.get_profile(profile["id"])
     assert saved_profile["proxy_geo"]["ip"]=="107.127.25.30"
     assert saved_profile["proxy_geo"]["city"]=="San Jose"
+
+
+def test_ensure_proxy_preset_binds_unbound_socks5_profile_for_inline_rotation_setup(app_client):
+    from backend import database as db
+
+    profile=db.create_profile(name="独立线路号",proxy="socks5://user:pass@166.194.147.60:1080")
+    assert profile.get("proxy_id") is None
+
+    res=app_client.post(f'/api/profiles/{profile["id"]}/ensure-proxy-preset')
+    assert res.status_code==200
+    caps=res.json()
+    assert caps["proxy_id"]
+    assert caps["can_rotate_ip"] is False
+
+    # Now rotation settings can be saved straight against the auto-bound preset
+    put_res=app_client.put(
+        f'/api/proxy-presets/{caps["proxy_id"]}/rotation-settings',
+        json={"url":"https://supplier.example/refresh?k=1"},
+    )
+    assert put_res.status_code==200
+    after_caps=app_client.get(f'/api/profiles/{profile["id"]}/proxy-capabilities').json()
+    assert after_caps["can_rotate_ip"] is True

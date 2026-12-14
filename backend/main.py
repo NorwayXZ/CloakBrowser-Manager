@@ -1382,6 +1382,43 @@ async def profile_proxy_capabilities(profile_id: str):
     except ValueError as exc: raise HTTPException(409,str(exc)) from exc
 
 
+@app.post("/api/profiles/{profile_id}/ensure-proxy-preset")
+async def ensure_profile_proxy_preset(profile_id: str):
+    """Ensure a SOCKS5 profile is bound to a saved proxy_preset so rotation settings can be edited in place."""
+    profile = db.get_profile(profile_id)
+    if not profile or profile.get("deleted_at"):
+        raise HTTPException(status_code=404, detail="环境不存在")
+    raw_proxy = str(profile.get("proxy") or "").strip()
+    if not raw_proxy.lower().startswith("socks5://"):
+        raise HTTPException(status_code=400, detail="当前环境未配置 SOCKS5 代理，暂不支持一键换 IP")
+    try:
+        bound_id = db.resolve_proxy_binding(raw_proxy, profile.get("proxy_id"))
+    except ValueError:
+        bound_id = None
+    if not bound_id:
+        presets = db.list_proxy_presets()
+        exact = next((p for p in presets if p.get("proxy") == raw_proxy), None)
+        if exact:
+            bound_id = exact["id"]
+        else:
+            existing_names = {p["name"] for p in presets}
+            base = f"{str(profile.get('name') or '环境').strip()[:40]} · SOCKS5"
+            candidate = base
+            idx = 2
+            while candidate in existing_names:
+                candidate = f"{base} ({idx})"
+                idx += 1
+            created = db.create_proxy_preset(candidate, raw_proxy, "socks5")
+            bound_id = created["id"]
+        with db.get_db() as conn:
+            conn.execute("UPDATE profiles SET proxy_id=? WHERE id=?", (bound_id, profile_id))
+            conn.commit()
+    try:
+        return proxy_rotation.profile_capabilities(profile_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @app.post("/api/proxy-presets/{proxy_id}/check", response_model=ProxyTestResponse)
 async def check_proxy_exit(proxy_id: str, req: ProxyExitCheckRequest):
     try:

@@ -14,6 +14,7 @@ const ViewerPage = lazy(() => import("../features/profiles/ViewerPage").then((m)
 const EditorPage = lazy(() => import("../features/editor/EditorPage").then((m) => ({ default: m.EditorPage })));
 const RelayNodesPanel = lazy(() => import("../features/proxies/RelayNodesPanel").then((m) => ({ default: m.RelayNodesPanel })));
 const ProxiesPage = lazy(() => import("../features/proxies/ProxiesPage").then((m) => ({ default: m.ProxiesPage })));
+const RotateIpPage = lazy(() => import("../features/proxies/RotateIpPage").then((m) => ({ default: m.RotateIpPage })));
 const DataPage = lazy(() => import("../features/data/DataPage").then((m) => ({ default: m.DataPage })));
 const MailPage = lazy(() => import("../features/mail/MailPage").then((m) => ({ default: m.MailPage })));
 const ChecksPage = lazy(() => import("../features/checks/ChecksPage").then((m) => ({ default: m.ChecksPage })));
@@ -51,6 +52,7 @@ export const routes: RouteObject[] = [
           { index: true, element: <ProfilesPage /> },
           { path: "new", element: page(<EditorPage mode="new" />) },
           { path: ":id/edit", element: page(<EditorPage mode="edit" />) },
+          { path: ":id/rotate-ip", element: page(<RotateIpPage mode="profile" returnTo="/profiles" />) },
           { path: ":id/viewer", element: page(<ViewerPage />) },
         ],
       },
@@ -61,6 +63,7 @@ export const routes: RouteObject[] = [
           { index: true, element: <NurseryPage /> },
           { path: "new", element: page(<EditorPage mode="new" returnTo="/nursery" defaultGroup={DEFAULT_NURSERY_GROUP} />) },
           { path: ":id/edit", element: page(<EditorPage mode="edit" returnTo="/nursery" />) },
+          { path: ":id/rotate-ip", element: page(<RotateIpPage mode="profile" returnTo="/nursery" />) },
           { path: ":id/viewer", element: page(<ViewerPage returnTo="/nursery" />) },
         ],
       },
@@ -70,6 +73,7 @@ export const routes: RouteObject[] = [
         children: [
           { index: true, element: <Navigate to="proxies" replace /> },
           { path: "proxies", element: page(<ProxiesPage />) },
+          { path: "proxies/:proxyId/rotate-ip", element: page(<RotateIpPage mode="preset" returnTo="/resources/proxies" />) },
           { path: "relays", element: page(<RelayNodesPanel />) },
           { path: "mail", element: page(<MailPage />) },
         ],

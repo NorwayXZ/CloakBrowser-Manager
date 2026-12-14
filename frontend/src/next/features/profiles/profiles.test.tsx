@@ -1097,23 +1097,41 @@ describe("homepage inline name, exit proxy & IP rotation dashboard", () => {
     expect(await within(row("Amazon Seller #1")).findByText("107.127.25.30")).toBeInTheDocument();
   });
 
-  it("shows an unmistakable IP rotation status board from the homepage row and upgrades on live recheck", async () => {
+  it("navigates to the dedicated IP rotation page on clicking 一键换 IP and only rotates after clicking 开始换 IP on that page", async () => {
+    let rotateTriggered = false;
     const { fetchMock } = await renderList([
       {
         path: "/api/profiles/a/proxy-capabilities",
-        respond: { proxy_id: "p1", can_rotate_ip: true, shared: true, affected_profile_ids: ["a", "e"] },
+        respond: { proxy_id: "p1", name: "美国 SOCKS5", can_rotate_ip: true, shared: true, affected_profile_ids: ["a", "e"] },
+      },
+      {
+        path: "/api/proxy-presets/p1/capabilities",
+        respond: { proxy_id: "p1", name: "美国 SOCKS5", can_rotate_ip: true, shared: true, affected_profile_ids: ["a", "e"] },
       },
       {
         path: "/api/proxy-presets/p1/rotations",
         respond: [
           {
+            id: "job-old",
+            state: "verified",
+            before_ip: "66.117.131.10",
+            after_ip: "66.117.131.115",
+          },
+        ],
+      },
+      {
+        method: "POST",
+        path: "/api/proxy-presets/p1/rotate",
+        respond: () => {
+          rotateTriggered = true;
+          return {
             id: "job-slow",
             state: "accepted_unverified",
             before_ip: "66.117.131.115",
             after_ip: "66.117.131.115",
             message: "换 IP 接口响应超时，实测当前出口仍为原 IP",
-          },
-        ],
+          };
+        },
       },
       {
         method: "POST",
@@ -1129,14 +1147,24 @@ describe("homepage inline name, exit proxy & IP rotation dashboard", () => {
       },
     ]);
 
+    // Step 1: Clicking "一键换 IP" enters the dedicated page WITHOUT triggering any rotation request
     fireEvent.click(within(row("Amazon Seller #1")).getByRole("button", { name: "一键换 IP「Amazon Seller #1」" }));
-    const dialog = await screen.findByRole("dialog", { name: "IP 切换结果" });
-    expect(await within(dialog).findByText("未切换成功 · 当前出口仍是原 IP")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "一键换 IP · Amazon Seller #1" })).toBeInTheDocument();
+    expect(await screen.findByText("准备就绪 · 点击下方按钮才开始换 IP")).toBeInTheDocument();
+    const startBtn = await screen.findByRole("button", { name: "开始换 IP" });
+    await waitFor(() => expect(startBtn).not.toBeDisabled());
+    expect(rotateTriggered).toBe(false);
+    expect(calls(fetchMock, "POST", /\/api\/proxy-presets\/p1\/rotate$/)).toHaveLength(0);
 
-    fireEvent.click(within(dialog).getByRole("button", { name: "重新实测当前出口" }));
-    expect(await within(dialog).findByText("切换成功 · 新出口 IP 已生效")).toBeInTheDocument();
-    expect(within(dialog).getByText("已换新 ✓")).toBeInTheDocument();
-    expect(within(dialog).getByText("107.127.25.30")).toBeInTheDocument();
+    // Step 2: Only after clicking "开始换 IP" on the dedicated page does rotation start
+    fireEvent.click(startBtn);
+    expect(await screen.findByText("未切换成功 · 当前出口仍是原 IP")).toBeInTheDocument();
+    expect(calls(fetchMock, "POST", /\/api\/proxy-presets\/p1\/rotate$/)).toHaveLength(1);
+
+    // Step 3: Live recheck upgrades verdict to green success
+    fireEvent.click(screen.getByRole("button", { name: "重新实测当前出口" }));
+    expect(await screen.findByText("切换成功 · 新出口 IP 已生效")).toBeInTheDocument();
+    expect(screen.getByText("已换新 ✓")).toBeInTheDocument();
     expect(calls(fetchMock, "POST", /\/api\/proxy-rotations\/job-slow\/recheck$/)).toHaveLength(1);
   });
 

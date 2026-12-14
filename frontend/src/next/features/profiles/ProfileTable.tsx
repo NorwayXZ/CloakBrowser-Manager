@@ -3,7 +3,6 @@ import { lazy, Suspense, useEffect, useRef, useState, type KeyboardEvent, type M
 import { cn } from "../../shared/lib/cn";
 import { matchesCombo } from "../../shared/lib/hotkeys";
 import { Badge, Button, Checkbox, IconButton, Menu, MenuItem, MenuSeparator, Spinner, StatusDot, Table, TD, TH, THead, TR, useToast } from "../../ui";
-import { ProxyIpRotationDialog } from "../proxies/ProxyIpActions";
 import { AgentLeaseBadge } from "./AgentLeaseBadge";
 import { NameField } from "./NameField";
 import type { NurseryBadgeInfo } from "./nurseryStatus";
@@ -31,6 +30,7 @@ export interface RowActions {
   launch: (profile: Profile, mode: LaunchMode) => void;
   stop: (profile: Profile) => void;
   edit: (profile: Profile) => void;
+  rotateIp: (profile: Profile) => void;
   openViewer: (profile: Profile) => void;
   duplicate: (profile: Profile) => void;
   trash: (profile: Profile) => void;
@@ -88,7 +88,6 @@ export function ProfileTable({
 }) {
   const toast = useToast();
   const [selfCheck, setSelfCheck] = useState<Profile | null>(null);
-  const [rotating, setRotating] = useState<Profile | null>(null);
   const [resetting, setResetting] = useState<Profile | null>(null);
   const [switchingProxy, setSwitchingProxy] = useState<Profile | null>(null);
   const bodyRef = useRef<HTMLTableSectionElement>(null);
@@ -318,14 +317,14 @@ export function ProfileTable({
                     <button
                       type="button"
                       disabled={isBusy}
-                      onClick={() => setRotating(profile)}
+                      onClick={() => actions.rotateIp(profile)}
                       onDoubleClick={(event) => event.stopPropagation()}
-                      title="打开一键换 IP 看板（刷新当前 SOCKS5 出口 IP 并实测对比）"
+                      title="进入一键换 IP 专页（进入后点击按钮才开始切换出口 IP）"
                       aria-label={`一键换 IP「${profile.name}」`}
                       className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded border border-border bg-surface-2 px-1.5 text-[11px] font-medium text-fg-2 transition-colors hover:border-accent/50 hover:text-accent disabled:opacity-50"
                     >
                       <RefreshCw className="h-2.5 w-2.5" aria-hidden />
-                      换IP
+                      一键换 IP
                     </button>
                   )}
                 </div>
@@ -442,8 +441,8 @@ export function ProfileTable({
                       切换代理
                     </MenuItem>
                     {profile.proxy?.toLowerCase().startsWith("socks5://") && (
-                      <MenuItem icon={<RefreshCw className="h-4 w-4" />} onSelect={() => setRotating(profile)}>
-                        一键切换 IP
+                      <MenuItem icon={<RefreshCw className="h-4 w-4" />} onSelect={() => actions.rotateIp(profile)}>
+                        一键换 IP
                       </MenuItem>
                     )}
                     {onTogglePin && (
@@ -488,9 +487,6 @@ export function ProfileTable({
       <Suspense fallback={null}>
         <SwitchProxyDialog profile={switchingProxy} onClose={() => setSwitchingProxy(null)} />
       </Suspense>
-    )}
-    {rotating && (
-      <ProxyIpRotationDialog profile={rotating} onClose={() => setRotating(null)} />
     )}
     </>
   );

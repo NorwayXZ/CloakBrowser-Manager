@@ -1,5 +1,6 @@
 import { AlertTriangle, ArrowRight, CheckCircle2, Clock, History, RefreshCw, Settings2, XCircle } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { useNavigate } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { isApiError, request } from "../../shared/api/client";
 import { cn } from "../../shared/lib/cn";
@@ -774,13 +775,17 @@ export function ProxyIpActions({
   configured?: boolean;
   editable?: boolean;
 }) {
+  const navigate = useNavigate();
   const ctrl = useProxyRotationController({ proxyId, profileId, configured });
   const [open, setOpen] = useState(false);
   const [settings, setSettings] = useState(false);
 
-  const handleRotate = async () => {
-    setOpen(true);
-    await ctrl.rotate();
+  const handleEnterRotatePage = () => {
+    if (profileId) {
+      navigate(`/profiles/${enc(profileId)}/rotate-ip`);
+    } else if (ctrl.id) {
+      navigate(`/resources/proxies/${enc(ctrl.id)}/rotate-ip`);
+    }
   };
 
   const handleRecords = async () => {
@@ -792,11 +797,10 @@ export function ProxyIpActions({
     <div className="mt-2 flex flex-wrap items-center gap-1.5 font-sans text-xs" onClick={(e) => e.stopPropagation()}>
       <Button
         size="sm"
-        disabled={(!ctrl.available && !ctrl.uncertain) || ctrl.pending}
-        loading={ctrl.pending}
-        onClick={() => void handleRotate()}
+        disabled={!ctrl.id && !profileId}
+        onClick={handleEnterRotatePage}
       >
-        {ctrl.uncertain ? "查询本次请求" : "一键切换 IP"}
+        一键换 IP
       </Button>
       {editable && ctrl.id && (
         <Button size="sm" variant="ghost" onClick={() => setSettings(true)}>

@@ -68,12 +68,18 @@ it("saves the refresh link without executing it and rotates through the Manager 
   fireEvent.change(within(dialog).getByLabelText("换 IP 链接"),{target:{value:"https://supplier.example/refresh?token=PRIVATE_SECRET"}});
   fireEvent.click(within(dialog).getByRole("button",{name:"保存切换设置"}));
   await waitFor(()=>expect(screen.queryByRole("dialog",{name:"配置一键换 IP"})).not.toBeInTheDocument());
-  const rotate=screen.getByRole("button",{name:"一键切换 IP"});
-  await waitFor(()=>expect(rotate).not.toBeDisabled());
+  const enterPage=screen.getByRole("button",{name:"一键换 IP"});
+  await waitFor(()=>expect(enterPage).not.toBeDisabled());
   expect(bodies(fetchMock,"POST","/api/proxy-presets/p1/rotate")).toHaveLength(0);
-  fireEvent.click(rotate);
-  await screen.findByText("已确认换 IP",{}, {timeout:4500});
-  expect(screen.getByText(/203.0.113.1.*203.0.113.2/)).toBeInTheDocument();
+  // Entering the dedicated page does NOT auto-rotate until "开始换 IP" is clicked
+  fireEvent.click(enterPage);
+  await screen.findByRole("heading",{name:"一键换 IP · 美国 SOCKS5"});
+  const startBtn=await screen.findByRole("button",{name:"开始换 IP"});
+  await waitFor(()=>expect(startBtn).not.toBeDisabled());
+  expect(bodies(fetchMock,"POST","/api/proxy-presets/p1/rotate")).toHaveLength(0);
+  fireEvent.click(startBtn);
+  await screen.findByText("切换成功 · 新出口 IP 已生效",{}, {timeout:4500});
+  expect(screen.getAllByText(/203.0.113.1.*203.0.113.2/).length).toBeGreaterThan(0);
   expect(bodies(fetchMock,"POST","/api/proxy-presets/p1/rotate")).toHaveLength(1);
   expect(fetchMock.mock.calls.every(([url])=>!String(url).includes("supplier.example"))).toBe(true);
   expect(screen.queryByText(/PRIVATE_SECRET/)).not.toBeInTheDocument();
@@ -118,12 +124,16 @@ it("preserves the request id after a lost response instead of rotating again", a
       return {id:"job1",state:"verified",before_ip:"203.0.113.1",after_ip:"203.0.113.2"};
     }},
   ]);
-  fireEvent.click(await screen.findByRole("button",{name:"一键切换 IP"}));
+  fireEvent.click(await screen.findByRole("button",{name:"一键换 IP"}));
+  await screen.findByRole("heading",{name:"一键换 IP · 美国 SOCKS5"});
+  const startBtn=await screen.findByRole("button",{name:"开始换 IP"});
+  await waitFor(()=>expect(startBtn).not.toBeDisabled());
+  fireEvent.click(startBtn);
   await screen.findByText(/请求结果未知/);
   const saved=sessionStorage.getItem("proxy-rotation:p1:");
   expect(saved).toBeTruthy();
-  fireEvent.click(within(screen.getByRole("dialog",{name:"IP 切换结果"})).getByRole("button",{name:"查询本次请求"}));
-  await screen.findByText("已确认换 IP");
+  fireEvent.click(screen.getByRole("button",{name:"查询本次请求"}));
+  await screen.findByText("切换成功 · 新出口 IP 已生效");
   const requests=bodies(fetchMock,"POST","/api/proxy-presets/p1/rotate");
   expect(requests).toHaveLength(2);
   expect(requests[0].request_id).toBe(saved);

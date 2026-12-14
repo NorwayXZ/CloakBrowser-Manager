@@ -221,6 +221,7 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
     launch: (profile, mode) => void launch([profile], mode),
     stop: (profile) => void stop([profile]),
     edit: (profile) => navigate(`${basePath}/${profile.id}/edit`),
+    rotateIp: (profile) => navigate(`${basePath}/${encodeURIComponent(profile.id)}/rotate-ip`),
     openViewer: (profile) => navigate(`${basePath}/${profile.id}/viewer`),
     duplicate: (profile) => void duplicate([profile]),
     trash: (profile) => void trash([profile]),
