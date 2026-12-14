@@ -71,9 +71,10 @@ logger = logging.getLogger("cloakbrowser.manager.browser")
 BROWSER_ENGINE_ENV = "CLOAKBROWSER_MANAGER_ENGINE"
 SYSTEM_CHROME_PATH_ENV = "CLOAKBROWSER_SYSTEM_CHROME_PATH"
 SESSION_RESTORE_ARG = "--restore-last-session"
-# macOS window watch: wait for the profile to open its files, then poll.
-MAC_WINDOW_WATCH_START_SECONDS = 10.0
-MAC_WINDOW_WATCH_INTERVAL_SECONDS = 2.0
+# macOS window watch: wait briefly for startup, then poll quickly so closing
+# the last window via red ✕ / ⌘W releases the 1-seat Pro license within ~1.5s.
+MAC_WINDOW_WATCH_START_SECONDS = 0.8
+MAC_WINDOW_WATCH_INTERVAL_SECONDS = 0.75
 # How long a macOS browser asked to quit gets to close its profile before
 # it is sent SIGTERM.
 MAC_GRACEFUL_QUIT_SECONDS = 15.0
@@ -102,6 +103,7 @@ CLOAKBROWSER_LICENSE_STARTUP_GRACE = 0.5
 # really open (or the process exits) before reporting success.
 MAC_STARTUP_OPEN_TIMEOUT_SECONDS = 45.0
 MAC_STARTUP_POLL_SECONDS = 0.5
+MAC_STARTUP_SETTLE_SECONDS = 0.55
 # Route the license check through the profile's proxy when the direct path to
 # cloakbrowser.dev is down (kernel switch, Chromium 148+).
 LICENSE_THROUGH_PROXY_ARG = "--license-through-proxy"
@@ -1633,7 +1635,7 @@ async def _launch_cloakbrowser_persistent_context_async(
         if browser is not None:
             with suppress(Exception):
                 await browser.close()
-        await _terminate_process_async(process)
+        await _terminate_process_async(process, ask_to_quit=False)
         await pw.stop()
         raise
 
@@ -1657,7 +1659,7 @@ async def _launch_cloakbrowser_persistent_context_async(
                 with suppress(Exception):
                     await browser.close()
         finally:
-            await _terminate_process_async(process)
+            await _terminate_process_async(process, ask_to_quit=not headless)
             await pw.stop()
 
     context.close = close_with_cleanup
@@ -2607,6 +2609,7 @@ class RunningProfile:
     # True when this instance runs headless (automation launches force it).
     headless: bool = False
     kernel_version: str | None = None
+    user_data_dir: Path | None = None
 
 
 class BrowserManager:
@@ -2619,6 +2622,54 @@ class BrowserManager:
         self._lock = asyncio.Lock()
         self._cdp_ports: set[int] = set()
         self._auto_launch_task: asyncio.Task | None = None
+        self.last_cloak_close_mono: float = 0.0
+        self.last_seat_denial_mono: float = 0.0
+        self.seat_change_seq: int = 0
+
+    def _note_cloak_seat_event(self, *, closed: bool = False, denied: bool = False) -> None:
+        now_mono = time.monotonic()
+        if closed:
+            self.last_cloak_close_mono = now_mono
+        if denied:
+            self.last_seat_denial_mono = now_mono
+        self.seat_change_seq += 1
+
+    async def reap_closed_windows(self) -> list[str]:
+        """Harvest any running profile whose process exited or whose macOS windows already closed.
+
+        Ensures closing Browser A via red ✕ and immediately clicking Open on Browser B
+        frees Browser A's 1-seat Pro license via SIGTERM right away instead of waiting
+        for the background window-watch polling interval.
+        """
+        reaped: list[str] = []
+        for pid, running in list(self.running.items()):
+            proc = running.browser_process
+            if proc is None:
+                continue
+            if proc.poll() is not None:
+                await self._on_browser_closed(
+                    pid,
+                    exit_reason=_browser_exit_reason(proc.returncode),
+                )
+                reaped.append(pid)
+                continue
+            if (
+                not running.headless
+                and self.runtime.host_os == "macos"
+                and self.runtime.runtime_mode == "native"
+                and running.user_data_dir is not None
+            ):
+                files_open = await asyncio.to_thread(
+                    profile_files_open, proc.pid, running.user_data_dir,
+                )
+                if files_open is False:
+                    logger.info(
+                        "Reaping already-closed macOS window for profile %s immediately",
+                        pid,
+                    )
+                    await self.stop(pid, reason="关闭了浏览器窗口", profile_closed=True)
+                    reaped.append(pid)
+        return reaped
 
     def _browser_engine(self, profile: dict[str, Any] | None = None) -> str:
         profile_engine = str((profile or {}).get("browser_engine") or "auto").strip().lower()
@@ -3408,6 +3459,7 @@ class BrowserManager:
             )
             startup_urls = _startup_urls_for_profile(profile, profile_id)
 
+            manual_confirmed_open = False
             if browser_engine == "webkit":
                 profile_cookies = _cookies_for_playwright(profile.get("cookies_json"))
                 try:
@@ -3465,7 +3517,9 @@ class BrowserManager:
                     **manual_extra,
                 )
                 if use_manual_cloakbrowser:
-                    await self._wait_for_manual_start(browser_process, user_data_dir)
+                    manual_confirmed_open = bool(
+                        await self._wait_for_manual_start(browser_process, user_data_dir)
+                    )
             else:
                 debug_args = [*extra_args, "--remote-debugging-address=127.0.0.1"]
                 last_cdp_error: Exception | None = None
@@ -3653,6 +3707,7 @@ class BrowserManager:
                 screen=(int(profile.get("screen_width") or 0), int(profile.get("screen_height") or 0)),
                 headless=effective_headless,
                 kernel_version=launched_kernel_ver,
+                user_data_dir=user_data_dir,
             )
             if context is not None:
                 context.on(
@@ -3681,10 +3736,21 @@ class BrowserManager:
                 and self.runtime.runtime_mode == "native"
             ):
                 # Manual and debug launches alike: a headless one has no window.
-                running.window_watch_task = asyncio.create_task(
-                    self._watch_macos_windows(profile_id, browser_process, user_data_dir),
-                    name=f"cloakbrowser-windows-{profile_id}",
-                )
+                if manual_confirmed_open:
+                    running.window_watch_task = asyncio.create_task(
+                        self._watch_macos_windows(
+                            profile_id,
+                            browser_process,
+                            user_data_dir,
+                            already_open=True,
+                        ),
+                        name=f"cloakbrowser-windows-{profile_id}",
+                    )
+                else:
+                    running.window_watch_task = asyncio.create_task(
+                        self._watch_macos_windows(profile_id, browser_process, user_data_dir),
+                        name=f"cloakbrowser-windows-{profile_id}",
+                    )
 
             async with self._lock:
                 self.running[profile_id] = running
@@ -3707,16 +3773,18 @@ class BrowserManager:
                 ws_port,
                 cdp_port if cdp_port is not None else "none",
             )
+            if browser_engine == "cloakbrowser":
+                self._note_cloak_seat_event()
             return running
 
-        except BaseException:
+        except BaseException as exc:
             async with self._lock:
                 self._launching.discard(profile_id)
             self.cookie_pulls.drop(profile_id)
             if context is not None:
                 await self._close_context(context, profile_id)
             elif browser_process is not None:
-                await _terminate_process_async(browser_process)
+                await _terminate_process_async(browser_process, ask_to_quit=False)
             if proxy_bridge is not None:
                 await proxy_bridge.close()
             if proxy_switch is not None:
@@ -3727,6 +3795,16 @@ class BrowserManager:
                 self._release_cdp_port(cdp_port)
             if display is not None:
                 await self.vnc.stop_vnc(display)
+            if isinstance(exc, BrowserLaunchError) and "授权并发已满" in str(exc):
+                self._note_cloak_seat_event(denied=True)
+                other_cloak = [
+                    r for r in self.running.values() if r.browser_engine == "cloakbrowser"
+                ]
+                if not other_cloak:
+                    raise BrowserLaunchError(
+                        "启动失败：授权并发已满 —— 本地浏览器窗口已全部关闭，但云端免费名额（1/1）仍在冷却释放中"
+                        "（上次异常中断后云端最长约 4 分钟自动归还），请看顶部名额指示灯变绿后即可打开"
+                    ) from exc
             raise
 
     async def _close_context(self, context: Any, profile_id: str) -> None:
@@ -3826,23 +3904,27 @@ class BrowserManager:
         self,
         process: subprocess.Popen[Any],
         user_data_dir: Path,
-    ) -> None:
+    ) -> bool:
         """Return once the browser has opened its profile; raise if it exits first.
 
-        Without this a launch reported success at once, and a Pro kernel that
-        could not verify its license showed no window and quietly exited.
+        Returns True when ``lsof`` positively observed open profile files, False
+        otherwise. Without this a launch reported success at once, and a Pro
+        kernel that could not verify its license showed no window and quietly exited.
         Outside macOS (no lsof check) only a quick early-exit check is made.
         """
         if not (self.runtime.host_os == "macos" and self.runtime.runtime_mode == "native"):
             await asyncio.sleep(CLOAKBROWSER_LICENSE_STARTUP_GRACE)
             _raise_if_exited(process)
-            return
+            return False
         deadline = time.monotonic() + MAC_STARTUP_OPEN_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             _raise_if_exited(process)
             opened = await asyncio.to_thread(profile_files_open, process.pid, user_data_dir)
             if opened is None or opened:
-                return  # open, or lsof cannot tell: never hold a launch on a guess
+                if MAC_STARTUP_POLL_SECONDS > 0 and MAC_STARTUP_SETTLE_SECONDS > 0:
+                    await asyncio.sleep(MAC_STARTUP_SETTLE_SECONDS)
+                    _raise_if_exited(process)
+                return bool(opened)  # open, or lsof cannot tell: never hold a launch on a guess
             await asyncio.sleep(MAC_STARTUP_POLL_SECONDS)
         _raise_if_exited(process)
         await _terminate_process_async(process)
@@ -3856,6 +3938,8 @@ class BrowserManager:
         profile_id: str,
         process: subprocess.Popen[Any],
         user_data_dir: Path,
+        *,
+        already_open: bool = False,
     ) -> None:
         """macOS keeps a browser running after its last window closes; end it then.
 
@@ -3868,7 +3952,9 @@ class BrowserManager:
         # A browser that has not opened its profile yet (a Pro kernel still
         # verifying its license, a slow start) holds no profile files either:
         # only a profile seen open and then released means the windows closed.
-        seen_open = False
+        # When _wait_for_manual_start already confirmed open files, start with
+        # seen_open=True so a quick close within the initial delay is never missed.
+        seen_open = already_open
         while process.poll() is None:
             files_open = await asyncio.to_thread(profile_files_open, process.pid, user_data_dir)
             if files_open is None or not seen_open and not files_open:
@@ -3969,7 +4055,27 @@ class BrowserManager:
             running.monitor_task.cancel()
             with suppress(asyncio.CancelledError):
                 await running.monitor_task
-        if not profile_closed and running.context is not None:
+        effective_profile_closed = profile_closed or running.headless
+        if (
+            not effective_profile_closed
+            and self.runtime.host_os == "macos"
+            and self.runtime.runtime_mode == "native"
+            and running.browser_process is not None
+            and running.browser_process.poll() is None
+            and running.user_data_dir is not None
+        ):
+            files_open = await asyncio.to_thread(
+                profile_files_open,
+                running.browser_process.pid,
+                running.user_data_dir,
+            )
+            if files_open is False:
+                logger.info(
+                    "Profile %s windows already closed before dispose; using SIGTERM to free license seat immediately",
+                    running.profile_id,
+                )
+                effective_profile_closed = True
+        if not effective_profile_closed and running.context is not None:
             try:
                 raw_c = await running.context.cookies()
                 if isinstance(raw_c, list):
@@ -3985,7 +4091,7 @@ class BrowserManager:
                         db.save_cookie_vault(running.profile_id, json.dumps(persistent, ensure_ascii=False))
             except Exception as exc:
                 logger.debug("Cookie vault snapshot before close skipped for %s: %s", running.profile_id, exc)
-        if profile_closed:
+        if effective_profile_closed:
             # Before a debug context's own cleanup, which would ask it to quit.
             await _terminate_process_async(running.browser_process, ask_to_quit=False)
         if close_context and running.context is not None:
@@ -4001,6 +4107,8 @@ class BrowserManager:
             await self.vnc.stop_vnc(running.display)
         if running.cdp_port is not None:
             self._release_cdp_port(running.cdp_port)
+        if running.browser_engine == "cloakbrowser":
+            self._note_cloak_seat_event(closed=True)
 
     async def _on_browser_closed(self, profile_id: str, *, exit_reason: str = "浏览器关闭"):
         """Release resources after a browser crash or user-initiated close."""

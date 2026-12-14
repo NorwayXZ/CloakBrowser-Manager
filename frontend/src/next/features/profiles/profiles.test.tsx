@@ -1177,4 +1177,47 @@ describe("homepage inline name, exit proxy & IP rotation dashboard", () => {
     fireEvent.click(screen.getByRole("button", { name: "最近修改 · Etsy UK" }));
     expect(await screen.findByRole("row", { name: "Etsy UK" })).toBeInTheDocument();
   });
+
+  it("displays real-time license seat status in the top bar and notifies when a cooling cloud seat becomes ready", async () => {
+    let seatPayload = {
+      tier: "free",
+      plan: "free",
+      active: 1,
+      limit: 1,
+      local_running: 0,
+      local_headless: 0,
+      releasing: true,
+      can_open_now: false,
+      state: "releasing_cloud",
+      label: "云端名额释放中 1/1 · 自动检测中…",
+      detail: "本地窗口已全部关闭，正在等待 CloakBrowser 云端归还名额。",
+    };
+
+    const { fetchMock } = await renderList([
+      {
+        path: /^\/api\/license\/seat/,
+        respond: () => seatPayload,
+      },
+    ]);
+
+    const releasingBtn = await screen.findByRole("button", { name: /云端名额释放中 1\/1/ });
+    expect(releasingBtn).toHaveAttribute("data-seat-state", "releasing_cloud");
+
+    // User clicks the indicator to immediately recheck after the cloud seat clears
+    seatPayload = {
+      ...seatPayload,
+      active: 0,
+      releasing: false,
+      can_open_now: true,
+      state: "ready",
+      label: "名额空闲 0/1 · 可立即开窗",
+      detail: "本地与云端授权名额均已空闲。",
+    };
+    fireEvent.click(releasingBtn);
+
+    const readyBtn = await screen.findByRole("button", { name: /名额空闲 0\/1 · 可立即开窗/ });
+    expect(readyBtn).toHaveAttribute("data-seat-state", "ready");
+    expect(await screen.findByText("授权名额已释放")).toBeInTheDocument();
+    expect(calls(fetchMock, "GET", /\/api\/license\/seat\?force=true$/)).toHaveLength(1);
+  });
 });

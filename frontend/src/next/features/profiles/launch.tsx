@@ -57,7 +57,14 @@ export function LaunchProvider({ children }: { children: ReactNode }) {
       const targets = profiles.filter((profile) => !isRunning(profile));
       if (targets.length === 0) return;
       mark(targets.map((p) => p.id), true);
+      const targetIdSet = new Set(targets.map((p) => p.id));
       const results = await Promise.allSettled(targets.map((profile) => profilesApi.preflight(profile.id, mode)));
+      if (getRunningCloakOthers(targetIdSet).length > 0) {
+        // Preflight harvests any macOS browser whose window was just closed via ✕;
+        // refresh the cached profile list so PreflightDialog never shows a stale conflict.
+        await queryClient.invalidateQueries({ queryKey: profileKeys.list });
+      }
+      void queryClient.invalidateQueries({ queryKey: profileKeys.licenseSeat });
       const entries: PreflightEntry[] = [];
       results.forEach((result, index) => {
         const profile = targets[index]!;

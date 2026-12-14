@@ -139,3 +139,25 @@ export interface SwitchProxyResult {
   } | null;
   profile: Profile;
 }
+
+export type LicenseSeatState =
+  | "ready"
+  | "occupied_local"
+  | "occupied_headless"
+  | "releasing_cloud"
+  | "keyless"
+  | "unknown";
+
+export interface LicenseSeatStatus {
+  tier: "none" | "free" | "paid" | "invalid" | "unknown";
+  plan?: string | null;
+  active?: number | null;
+  limit?: number | null;
+  local_running: number;
+  local_headless: number;
+  releasing: boolean;
+  can_open_now: boolean;
+  state: LicenseSeatState;
+  label: string;
+  detail?: string | null;
+}

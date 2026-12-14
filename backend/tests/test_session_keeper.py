@@ -463,3 +463,128 @@ async def test_stopping_after_the_last_window_closed_sigterms_before_the_context
     await manager.stop("p1", reason="关闭了浏览器窗口", profile_closed=True)
 
     assert order == ["terminate ask_to_quit=False", "close context", "terminate ask_to_quit=True"]
+
+
+@pytest.mark.asyncio
+async def test_window_watch_catches_quick_close_within_initial_delay_when_already_open(monkeypatch, tmp_path: Path):
+    """If _wait_for_manual_start already observed open profile files and the user clicked ✕
+    before _watch_macos_windows took its first sample, already_open=True prevents a stuck zombie."""
+    manager = BrowserManager(RuntimeConfig("macos", "native", "native-window", tmp_path))
+    monkeypatch.setattr(module, "MAC_WINDOW_WATCH_START_SECONDS", 0)
+    monkeypatch.setattr(module, "MAC_WINDOW_WATCH_INTERVAL_SECONDS", 0)
+    remaining = [False, False]
+    process = MagicMock(pid=42)
+    process.poll.side_effect = lambda: None if remaining else 0
+    monkeypatch.setattr(module, "profile_files_open", lambda *_a: remaining.pop(0))
+    stop = AsyncMock()
+    monkeypatch.setattr(manager, "stop", stop)
+
+    await manager._watch_macos_windows("p1", process, tmp_path, already_open=True)
+
+    stop.assert_awaited_once_with("p1", reason="关闭了浏览器窗口", profile_closed=True)
+
+
+@pytest.mark.asyncio
+async def test_stop_auto_detects_already_closed_macos_window_to_avoid_4min_seat_lock(monkeypatch, tmp_path: Path):
+    """Clicking Stop/Reset right after closing the browser window via ✕ must use SIGTERM
+    (ask_to_quit=False), never request_app_quit on a 0-window process."""
+    manager = BrowserManager(RuntimeConfig("macos", "native", "native-window", tmp_path))
+    browser = _Browser(quits=True)
+    asked: list[int] = []
+    monkeypatch.setattr(module, "request_app_quit", lambda pid: asked.append(pid) or True)
+    monkeypatch.setattr(module, "profile_files_open", lambda *_a: False)
+    monkeypatch.setattr("backend.database.mark_profile_exit", lambda *_a: None)
+    manager.running["p1"] = module.RunningProfile(
+        profile_id="p1",
+        context=None,
+        cdp_port=None,
+        browser_process=browser,
+        user_data_dir=tmp_path,
+    )
+
+    await manager.stop("p1", reason="重置环境", profile_closed=False)
+
+    assert asked == []
+    assert browser.signals == ["TERM"]
+
+
+@pytest.mark.asyncio
+async def test_stop_uses_sigterm_for_headless_browser_to_avoid_seat_lock(monkeypatch, tmp_path: Path):
+    manager = BrowserManager(RuntimeConfig("macos", "native", "native-window", tmp_path))
+    browser = _Browser(quits=True)
+    asked: list[int] = []
+    monkeypatch.setattr(module, "request_app_quit", lambda pid: asked.append(pid) or True)
+    monkeypatch.setattr("backend.database.mark_profile_exit", lambda *_a: None)
+    manager.running["p1"] = module.RunningProfile(
+        profile_id="p1",
+        context=None,
+        cdp_port=None,
+        browser_process=browser,
+        headless=True,
+        user_data_dir=tmp_path,
+    )
+
+    await manager.stop("p1", reason="养号完成", profile_closed=False)
+
+    assert asked == []
+    assert browser.signals == ["TERM"]
+
+
+@pytest.mark.asyncio
+async def test_reap_closed_windows_harvests_windowless_macos_browser_immediately(monkeypatch, tmp_path: Path):
+    manager = BrowserManager(RuntimeConfig("macos", "native", "native-window", tmp_path))
+    browser = _Browser(quits=True)
+    asked: list[int] = []
+    monkeypatch.setattr(module, "request_app_quit", lambda pid: asked.append(pid) or True)
+    monkeypatch.setattr(module, "profile_files_open", lambda *_a: False)
+    monkeypatch.setattr("backend.database.mark_profile_exit", lambda *_a: None)
+    manager.running["p1"] = module.RunningProfile(
+        profile_id="p1",
+        context=None,
+        cdp_port=None,
+        browser_process=browser,
+        headless=False,
+        user_data_dir=tmp_path,
+    )
+
+    reaped = await manager.reap_closed_windows()
+
+    assert reaped == ["p1"]
+    assert "p1" not in manager.running
+    assert asked == []
+    assert browser.signals == ["TERM"]
+
+
+@pytest.mark.asyncio
+async def test_license_seat_endpoint_tracks_cloud_releasing_and_ready(monkeypatch):
+    from backend import main
+
+    cloud_payload = {
+        "tier": "free",
+        "plan": "free",
+        "active": 1,
+        "limit": 1,
+        "cloud_state": "ok",
+        "reason": None,
+    }
+    monkeypatch.setattr(main.kernel, "query_cloud_seats", lambda: dict(cloud_payload))
+    saved_running = dict(main.browser_mgr.running)
+    main.browser_mgr.running.clear()
+    try:
+        main.browser_mgr._note_cloak_seat_event(closed=True)
+        releasing_resp = await main.get_license_seat_status(force=True)
+        assert releasing_resp.state == "releasing_cloud"
+        assert releasing_resp.releasing is True
+        assert releasing_resp.can_open_now is False
+        assert "1/1" in releasing_resp.label
+
+        cloud_payload["active"] = 0
+        main.browser_mgr._note_cloak_seat_event()
+        ready_resp = await main.get_license_seat_status(force=True)
+        assert ready_resp.state == "ready"
+        assert ready_resp.releasing is False
+        assert ready_resp.can_open_now is True
+        assert "0/1" in ready_resp.label
+    finally:
+        main.browser_mgr.running.clear()
+        main.browser_mgr.running.update(saved_running)

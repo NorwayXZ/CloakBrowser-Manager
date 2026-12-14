@@ -7,6 +7,7 @@ import type {
   FingerprintReport,
   LaunchMode,
   LaunchResult,
+  LicenseSeatStatus,
   Preflight,
   Profile,
   ProfileCreate,
@@ -27,6 +28,7 @@ export const profileKeys = {
   trash: ["profiles", "trash"] as const,
   sentenceOptions: ["profiles", "sentence-options"] as const,
   deviceTemplates: ["device-templates"] as const,
+  licenseSeat: ["license", "seat"] as const,
 };
 
 const enc = encodeURIComponent;
@@ -74,6 +76,8 @@ export const profilesApi = {
   releaseLease: (id: string) => request<{ released: boolean }>(`/api/profiles/${enc(id)}/lease`, { method: "DELETE" }),
   setClipboard: (id: string, text: string) => request<{ ok: boolean }>(`/api/profiles/${enc(id)}/clipboard`, { method: "POST", body: { text } }),
   getClipboard: (id: string) => request<{ text: string }>(`/api/profiles/${enc(id)}/clipboard`),
+  licenseSeat: (force = false) =>
+    request<LicenseSeatStatus>(force ? "/api/license/seat?force=true" : "/api/license/seat"),
 };
 
 /** All profiles, refreshed every 3 s for status (paused while the window is hidden). */
@@ -83,6 +87,22 @@ export function useProfiles() {
 
 export function useGroups() {
   return useQuery({ queryKey: profileKeys.groups, queryFn: profilesApi.groups });
+}
+
+/** Real-time CloakBrowser seat readiness; polls every 3 s while closing/releasing, 15 s when idle. */
+export function useLicenseSeat() {
+  return useQuery({
+    queryKey: profileKeys.licenseSeat,
+    queryFn: () => profilesApi.licenseSeat(false),
+    refetchInterval: (query) => {
+      const data = query.state.data;
+      if (!data) return 5_000;
+      if (data.releasing || data.state === "releasing_cloud" || data.state === "occupied_local") {
+        return 3_000;
+      }
+      return 15_000;
+    },
+  });
 }
 
 export function useSentenceOptions(enabled: boolean) {
@@ -100,6 +120,7 @@ export function useInvalidateProfiles() {
     Promise.all([
       queryClient.invalidateQueries({ queryKey: profileKeys.list }),
       queryClient.invalidateQueries({ queryKey: profileKeys.trash }),
+      queryClient.invalidateQueries({ queryKey: profileKeys.licenseSeat }),
       queryClient.invalidateQueries({ queryKey: ["manager", "status"] }),
     ]);
 }

@@ -109,6 +109,7 @@ from .models import (
     KernelLicenseKeyRequest,
     KernelOverviewResponse,
     KernelSettingsModel,
+    LicenseSeatStatusResponse,
     LlmSettingsModel,
     MailAddressCreate,
     MailSettingsModel,
@@ -1909,8 +1910,16 @@ def _record_warmup_window_deferred(profile: dict, recent: list, now: datetime) -
     })
 
 
+def _visible_cloak_running() -> bool:
+    return any(
+        getattr(r, "browser_engine", "cloakbrowser") == "cloakbrowser"
+        and not getattr(r, "headless", False)
+        for r in browser_mgr.running.values()
+    )
+
+
 async def _warmup_tick() -> None:
-    if _warmup_busy():
+    if _warmup_busy() or _visible_cloak_running():
         return
     now = datetime.now().astimezone()
     today = warmup.start_of_today(now)
@@ -2507,7 +2516,7 @@ def _start_evolution_task(profile: dict, trigger: str) -> bool:
 
 
 async def _evolution_tick() -> None:
-    if _evolution_busy() or evolution.AUTOMATION_LOCK.owner is not None:
+    if _evolution_busy() or evolution.AUTOMATION_LOCK.owner is not None or _visible_cloak_running():
         return
     now = datetime.now().astimezone()
     for profile in await asyncio.to_thread(db.list_profiles):
@@ -2760,11 +2769,36 @@ async def import_configuration(payload: dict = Body(...)):
 # ── Launch / Stop ─────────────────────────────────────────────────────────────
 
 
+async def _preempt_headless_cloak_for_user(exclude_profile_id: str) -> None:
+    """Stop any background headless CloakBrowser session so a manual user launch gets the seat."""
+    headless_ids = [
+        pid
+        for pid, r in list(browser_mgr.running.items())
+        if pid != exclude_profile_id
+        and getattr(r, "browser_engine", "cloakbrowser") == "cloakbrowser"
+        and getattr(r, "headless", False)
+    ]
+    if not headless_ids:
+        return
+    for holder in (_warmup_current, _evolution_current):
+        task = holder.get("task")
+        if task is not None and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(task, timeout=3.0)
+    for pid in headless_ids:
+        if pid in browser_mgr.running:
+            logger.info("Preempting headless CloakBrowser %s for manual user launch", pid)
+            await browser_mgr.stop(pid, reason="自动让位给手动打开的浏览器", profile_closed=True)
+
+
 @app.get("/api/profiles/{profile_id}/preflight", response_model=PreflightResponse)
 async def profile_preflight(profile_id: str, launch_mode: str = "manual"):
     profile = db.get_profile(profile_id)
     if not profile or profile.get("deleted_at"):
         raise HTTPException(status_code=404, detail="Profile not found")
+    if browser_mgr.running:
+        await browser_mgr.reap_closed_windows()
     mode = "debug" if launch_mode == "debug" else "manual"
     return PreflightResponse(**browser_mgr.preflight(profile, mode))
 
@@ -2777,8 +2811,12 @@ async def launch_profile(
     profile = db.get_profile(profile_id)
     if not profile:
         raise HTTPException(status_code=404, detail="Profile not found")
+    if browser_mgr.running:
+        await browser_mgr.reap_closed_windows()
     if profile_id in browser_mgr.running:
         raise HTTPException(status_code=409, detail="Profile is already running")
+    if browser_mgr._browser_engine(profile) == "cloakbrowser" and not bool(profile.get("headless", False)):
+        await _preempt_headless_cloak_for_user(profile_id)
 
     try:
         preflight = browser_mgr.preflight(profile, req.launch_mode if req else "manual")
@@ -3280,6 +3318,191 @@ def _kernel_overview_response() -> KernelOverviewResponse:
     )
 
 
+_seat_cache_lock = asyncio.Lock()
+_seat_cache: dict[str, Any] = {
+    "mono": 0.0,
+    "seq": -1,
+    "cloud": None,
+    "releasing": False,
+}
+
+
+@app.get("/api/license/seat", response_model=LicenseSeatStatusResponse)
+async def get_license_seat_status(force: bool = False):
+    """Real-time CloakBrowser seat availability combining local running windows and cloud lease."""
+    if browser_mgr.running:
+        await browser_mgr.reap_closed_windows()
+
+    now_mono = time.monotonic()
+    seq = getattr(browser_mgr, "seat_change_seq", 0)
+    recent_watch = (
+        (now_mono - getattr(browser_mgr, "last_cloak_close_mono", 0.0) < 30.0)
+        or (now_mono - getattr(browser_mgr, "last_seat_denial_mono", 0.0) < 260.0)
+    )
+    async with _seat_cache_lock:
+        age = now_mono - float(_seat_cache["mono"] or 0.0)
+        ttl = 2.8 if (_seat_cache["releasing"] or recent_watch) else 30.0
+        need_fetch = (
+            _seat_cache["cloud"] is None
+            or _seat_cache["seq"] != seq
+            or age >= ttl
+            or (force and age >= 1.2)
+        )
+        if need_fetch:
+            try:
+                cloud = await asyncio.to_thread(kernel.query_cloud_seats)
+            except Exception as exc:
+                logger.debug("License seat lookup failed: %s", exc)
+                cloud = {
+                    "tier": "unknown",
+                    "plan": None,
+                    "active": None,
+                    "limit": None,
+                    "cloud_state": "unreachable",
+                    "reason": None,
+                }
+            _seat_cache["cloud"] = cloud
+            _seat_cache["mono"] = time.monotonic()
+            _seat_cache["seq"] = getattr(browser_mgr, "seat_change_seq", 0)
+        else:
+            cloud = _seat_cache["cloud"]
+
+    raw_tier = str(cloud.get("tier") or "unknown")
+    tier: Any = raw_tier if raw_tier in {"none", "free", "paid", "invalid", "unknown"} else "unknown"
+    plan = cloud.get("plan")
+    active = cloud.get("active") if isinstance(cloud.get("active"), int) else None
+    limit = cloud.get("limit") if isinstance(cloud.get("limit"), int) else None
+    cloud_state = str(cloud.get("cloud_state") or "unknown")
+
+    local_visible = [
+        r for r in browser_mgr.running.values()
+        if getattr(r, "browser_engine", "cloakbrowser") == "cloakbrowser"
+        and not getattr(r, "headless", False)
+    ]
+    local_headless = [
+        r for r in browser_mgr.running.values()
+        if getattr(r, "browser_engine", "cloakbrowser") == "cloakbrowser"
+        and getattr(r, "headless", False)
+    ]
+    local_running_count = len(local_visible)
+    local_headless_count = len(local_headless)
+
+    if tier == "none":
+        _seat_cache["releasing"] = False
+        return LicenseSeatStatusResponse(
+            tier="none",
+            plan=plan,
+            active=local_running_count,
+            limit=None,
+            local_running=local_running_count,
+            local_headless=local_headless_count,
+            releasing=False,
+            can_open_now=True,
+            state="keyless",
+            label="开源内核 · 不限窗口数",
+            detail="当前使用无并发名额限制的开源内核，可随时同时打开多个窗口。",
+        )
+
+    if local_running_count > 0:
+        _seat_cache["releasing"] = False
+        eff_active = max(local_running_count, active or 0)
+        if limit is not None and local_running_count >= limit:
+            holder_profile = db.get_profile(local_visible[0].profile_id)
+            holder_name = (holder_profile or {}).get("name") or local_visible[0].profile_id[:8]
+            return LicenseSeatStatusResponse(
+                tier=tier,
+                plan=plan,
+                active=eff_active,
+                limit=limit,
+                local_running=local_running_count,
+                local_headless=local_headless_count,
+                releasing=False,
+                can_open_now=False,
+                state="occupied_local",
+                label=f"名额占用 {local_running_count}/{limit} · {holder_name}",
+                detail="关闭当前浏览器窗口后名额会立即释放；也可以直接点击新浏览器的「打开 → 接力打开」一键关旧开新。",
+            )
+        cap_text = f"{eff_active}/{limit}" if limit is not None else f"{eff_active}"
+        return LicenseSeatStatusResponse(
+            tier=tier,
+            plan=plan,
+            active=eff_active,
+            limit=limit,
+            local_running=local_running_count,
+            local_headless=local_headless_count,
+            releasing=False,
+            can_open_now=True,
+            state="ready",
+            label=f"名额可用 {cap_text} · 可继续开窗",
+            detail="当前授权还有剩余并发名额，可以直接继续打开新窗口。",
+        )
+
+    if local_headless_count > 0:
+        _seat_cache["releasing"] = False
+        eff_active = max(local_headless_count, active or 0)
+        cap_text = f"{eff_active}/{limit}" if limit is not None else f"{eff_active}"
+        return LicenseSeatStatusResponse(
+            tier=tier,
+            plan=plan,
+            active=eff_active,
+            limit=limit,
+            local_running=0,
+            local_headless=local_headless_count,
+            releasing=False,
+            can_open_now=True,
+            state="occupied_headless",
+            label=f"后台任务借用名额 {cap_text} · 点打开自动让位",
+            detail="后台静默养号或检测正在运行；你点击任意浏览器的「打开」时，后台任务会自动让位并立即开窗。",
+        )
+
+    if cloud_state == "ok" and limit is not None and active is not None and active >= limit:
+        _seat_cache["releasing"] = True
+        return LicenseSeatStatusResponse(
+            tier=tier,
+            plan=plan,
+            active=active,
+            limit=limit,
+            local_running=0,
+            local_headless=0,
+            releasing=True,
+            can_open_now=False,
+            state="releasing_cloud",
+            label=f"云端名额释放中 {active}/{limit} · 自动检测中…",
+            detail="本地窗口已全部关闭，正在等待 CloakBrowser 云端归还名额（每 3 秒自动检测，指示灯变绿即可立即打开新窗口）。",
+        )
+
+    _seat_cache["releasing"] = False
+    if cloud_state == "ok":
+        cap_text = f" {active if active is not None else 0}/{limit}" if limit is not None else ""
+        return LicenseSeatStatusResponse(
+            tier=tier,
+            plan=plan,
+            active=active if active is not None else 0,
+            limit=limit,
+            local_running=0,
+            local_headless=0,
+            releasing=False,
+            can_open_now=True,
+            state="ready",
+            label=f"名额空闲{cap_text} · 可立即开窗",
+            detail="本地与云端授权名额均已空闲，现在点击任意浏览器即可立即打开。",
+        )
+
+    return LicenseSeatStatusResponse(
+        tier=tier,
+        plan=plan,
+        active=active,
+        limit=limit,
+        local_running=0,
+        local_headless=0,
+        releasing=False,
+        can_open_now=True,
+        state="unknown",
+        label="本地名额空闲 · 可打开窗口",
+        detail="本地没有任何运行中的浏览器；暂未连上授权服务器读取云端计数。",
+    )
+
+
 @app.get("/api/kernel", response_model=KernelOverviewResponse)
 async def get_kernel_overview():
     try:
@@ -3333,6 +3556,7 @@ async def save_kernel_license_key(body: KernelLicenseKeyRequest):
         await asyncio.to_thread(kernel.save_license_key, body.license_key)
     except kernel.KernelError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    browser_mgr._note_cloak_seat_event()
     return await asyncio.to_thread(_kernel_overview_response)
 
 
@@ -3342,6 +3566,7 @@ async def remove_kernel_license_key():
         await asyncio.to_thread(kernel.remove_license_key)
     except kernel.KernelError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    browser_mgr._note_cloak_seat_event()
     return await asyncio.to_thread(_kernel_overview_response)
 
 

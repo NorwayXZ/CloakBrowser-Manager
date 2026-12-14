@@ -7,14 +7,14 @@ import { request } from "../../shared/api/client";
 import { cn } from "../../shared/lib/cn";
 import { formatShortcut, useHotkeys } from "../../shared/lib/hotkeys";
 import { Button, EmptyState, ErrorState, IconButton, Input, Kbd, Menu, MenuItem, Skeleton, useToast } from "../../ui";
-import { useGroups, useProfiles } from "./api";
+import { profileKeys, profilesApi, useGroups, useLicenseSeat, useProfiles } from "./api";
 import { useProfileActions } from "./actions";
 import { ALL_GROUPS, countByGroup, filterProfiles, formatDateTime, isNurseryGroupName, isNurseryProfile, isRunning, recentActivityOf } from "./format";
 import { GroupBar } from "./GroupBar";
 import { useLaunch } from "./launch";
 import { computeNurseryBadge, useNurseryWarmupMap, type NurseryBadgeInfo } from "./nurseryStatus";
 import { ProfileTable, type RowActions } from "./ProfileTable";
-import type { Profile } from "./types";
+import type { LicenseSeatStatus, Profile } from "./types";
 
 // Only needed after a click: kept out of the first load.
 const SentenceDialog = lazy(() => import("./CreateDialogs").then((m) => ({ default: m.SentenceDialog })));
@@ -58,6 +58,9 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
 
   const profiles = useProfiles();
   const groups = useGroups();
+  const licenseSeat = useLicenseSeat();
+  const [recheckingSeat, setRecheckingSeat] = useState(false);
+  const prevSeatStateRef = useRef<string | null>(null);
   const queryClient = useQueryClient();
   const toast = useToast();
   const { launch, stop, busy } = useLaunch();
@@ -118,6 +121,30 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
   const chosen = useMemo(() => all.filter((p) => selected.has(p.id)), [all, selected]);
   const runningCount = all.filter(isRunning).length;
   const { lastOpened, lastEdited } = useMemo(() => recentActivityOf(all), [all]);
+
+  useEffect(() => {
+    const nextState = licenseSeat.data?.state ?? null;
+    if (prevSeatStateRef.current === "releasing_cloud" && nextState === "ready") {
+      toast.show({
+        tone: "success",
+        title: "授权名额已释放",
+        description: "云端并发名额已归还，现在可以立即打开下一个浏览器窗口了。",
+      });
+    }
+    if (nextState) prevSeatStateRef.current = nextState;
+  }, [licenseSeat.data?.state, toast]);
+
+  const forceRecheckSeat = useCallback(async () => {
+    setRecheckingSeat(true);
+    try {
+      const fresh = await profilesApi.licenseSeat(true);
+      queryClient.setQueryData(profileKeys.licenseSeat, fresh);
+    } catch {
+      // Ignore transient network errors; background polling continues automatically.
+    } finally {
+      setRecheckingSeat(false);
+    }
+  }, [queryClient]);
 
   const locateRecent = useCallback(
     (target: Profile) => {
@@ -225,7 +252,16 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
         <div className="flex shrink-0 flex-col gap-3 pb-3">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
-              <h1 className="text-xl font-semibold tracking-tight text-fg">{isNursery ? "产房" : "环境"}</h1>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h1 className="text-xl font-semibold tracking-tight text-fg">{isNursery ? "产房" : "环境"}</h1>
+                {licenseSeat.data && (
+                  <LicenseSeatIndicator
+                    seat={licenseSeat.data}
+                    rechecking={recheckingSeat}
+                    onRecheck={() => void forceRecheckSeat()}
+                  />
+                )}
+              </div>
               <p className="text-sm text-fg-2">
                 {profiles.isSuccess
                   ? isNursery
@@ -536,6 +572,59 @@ function NurseryFilterBar({
         })}
       </ul>
     </nav>
+  );
+}
+
+function LicenseSeatIndicator({
+  seat,
+  rechecking,
+  onRecheck,
+}: {
+  seat: LicenseSeatStatus;
+  rechecking: boolean;
+  onRecheck: () => void;
+}) {
+  const toneClass =
+    seat.state === "releasing_cloud"
+      ? "border-warning/55 bg-warning-soft text-warning hover:border-warning"
+      : seat.state === "occupied_local"
+        ? "border-info/45 bg-info-soft/85 text-info hover:border-info"
+        : seat.state === "occupied_headless"
+          ? "border-accent/45 bg-accent-soft text-accent hover:border-accent"
+          : seat.state === "unknown"
+            ? "border-border-strong bg-surface-2 text-fg-2 hover:border-fg-3"
+            : "border-success/45 bg-success-soft/85 text-success hover:border-success";
+
+  const dotClass =
+    seat.state === "releasing_cloud"
+      ? "animate-pulse bg-warning"
+      : seat.state === "occupied_local"
+        ? "bg-info"
+        : seat.state === "occupied_headless"
+          ? "bg-accent"
+          : seat.state === "unknown"
+            ? "bg-fg-3"
+            : "bg-success";
+
+  return (
+    <button
+      type="button"
+      data-seat-state={seat.state}
+      onClick={onRecheck}
+      disabled={rechecking}
+      title={seat.detail ? `${seat.detail}（点击可立即向云端重检名额）` : "点击立即向云端重检授权名额"}
+      aria-label={`授权名额状态：${seat.label}`}
+      className={cn(
+        "inline-flex h-7 max-w-full items-center gap-1.5 rounded-full border px-2.5 text-xs font-semibold transition-colors",
+        toneClass,
+      )}
+    >
+      <span aria-hidden className={cn("h-2 w-2 shrink-0 rounded-full", dotClass)} />
+      <span className="truncate">{seat.label}</span>
+      {(seat.state === "releasing_cloud" || rechecking) && (
+        <RefreshCw className={cn("h-3 w-3 shrink-0", (rechecking || seat.releasing) && "animate-spin")} aria-hidden />
+      )}
+    </button>
   );
 }
 

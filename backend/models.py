@@ -858,6 +858,27 @@ class KernelCheckResponse(BaseModel):
     pinned: bool = False
 
 
+class LicenseSeatStatusResponse(BaseModel):
+    tier: Literal["none", "free", "paid", "invalid", "unknown"] = "unknown"
+    plan: str | None = None
+    active: int | None = None
+    limit: int | None = None
+    local_running: int = 0
+    local_headless: int = 0
+    releasing: bool = False
+    can_open_now: bool = True
+    state: Literal[
+        "ready",
+        "occupied_local",
+        "occupied_headless",
+        "releasing_cloud",
+        "keyless",
+        "unknown",
+    ] = "ready"
+    label: str = "名额空闲 · 可立即开窗"
+    detail: str | None = None
+
+
 class CookieMergeRequest(BaseModel):
     text: str
     domain: str | None = None

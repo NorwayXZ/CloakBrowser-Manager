@@ -101,6 +101,41 @@ def resolve_license() -> LicenseState:
     )
 
 
+def query_cloud_seats() -> dict[str, Any]:
+    """Query cloakbrowser.dev for real-time active/limit seat usage; never exposes the key."""
+    license_state = resolve_license()
+    if not license_state.entitled_pro:
+        return {
+            "tier": license_state.tier,
+            "plan": license_state.plan,
+            "active": None,
+            "limit": None,
+            "cloud_state": "not_applicable",
+            "reason": None,
+        }
+    from cloakbrowser.license import get_session_seats, resolve_license_key
+
+    key = resolve_license_key(None)
+    if not key:
+        return {
+            "tier": license_state.tier,
+            "plan": license_state.plan,
+            "active": None,
+            "limit": None,
+            "cloud_state": "not_applicable",
+            "reason": None,
+        }
+    seats = get_session_seats(key)
+    return {
+        "tier": license_state.tier,
+        "plan": license_state.plan,
+        "active": seats.active,
+        "limit": seats.limit,
+        "cloud_state": seats.state,
+        "reason": seats.reason,
+    }
+
+
 LICENSE_KEY_FILENAME = "license.key"
 ENV_LICENSE_KEY = "CLOAKBROWSER_LICENSE_KEY"
 
