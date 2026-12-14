@@ -86,6 +86,7 @@ def init_db():
                 launch_args TEXT DEFAULT '[]',
                 fingerprint_options_json TEXT,
                 last_opened_at TEXT,
+                last_edited_at TEXT,
                 proxy_geo_json TEXT,
                 deleted_at TEXT,
                 notes TEXT,
@@ -325,6 +326,20 @@ def init_db():
             conn.commit()
         if "kernel_version" not in cols:
             conn.execute("ALTER TABLE profiles ADD COLUMN kernel_version TEXT")
+            conn.commit()
+        if "last_edited_at" not in cols:
+            conn.execute("ALTER TABLE profiles ADD COLUMN last_edited_at TEXT")
+            conn.execute(
+                """
+                UPDATE profiles
+                SET last_edited_at = updated_at
+                WHERE last_edited_at IS NULL
+                  AND updated_at IS NOT NULL
+                  AND updated_at != created_at
+                  AND (last_exit_at IS NULL OR substr(updated_at, 1, 19) != substr(last_exit_at, 1, 19))
+                  AND (last_opened_at IS NULL OR substr(updated_at, 1, 19) != substr(last_opened_at, 1, 19))
+                """
+            )
             conn.commit()
 
         # Backfill kernel_version for pre-existing CloakBrowser profiles from
@@ -905,9 +920,12 @@ def update_profile(profile_id: str, **fields: Any) -> dict[str, Any] | None:
             update_cols.append(f"{col} = ?")
             update_vals.append(value)
 
+    now = _now()
     if update_cols:
         update_cols.append("updated_at = ?")
-        update_vals.append(_now())
+        update_vals.append(now)
+        update_cols.append("last_edited_at = ?")
+        update_vals.append(now)
         update_vals.append(profile_id)
         with get_db() as conn:
             conn.execute(
@@ -923,6 +941,11 @@ def update_profile(profile_id: str, **fields: Any) -> dict[str, Any] | None:
                 conn.execute(
                     "INSERT INTO profile_tags (profile_id, tag, color) VALUES (?, ?, ?)",
                     (profile_id, t["tag"], t.get("color")),
+                )
+            if not update_cols:
+                conn.execute(
+                    "UPDATE profiles SET updated_at = ?, last_edited_at = ? WHERE id = ?",
+                    (now, now, profile_id),
                 )
             conn.commit()
 

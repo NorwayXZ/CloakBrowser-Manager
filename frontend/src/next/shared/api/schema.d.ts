@@ -3474,6 +3474,8 @@ export interface components {
             id: string;
             /** Kernel Version */
             kernel_version?: string | null;
+            /** Last Edited At */
+            last_edited_at?: string | null;
             /** Last Exit At */
             last_exit_at?: string | null;
             /** Last Exit Reason */

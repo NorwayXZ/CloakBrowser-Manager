@@ -9,7 +9,7 @@ import { formatShortcut, useHotkeys } from "../../shared/lib/hotkeys";
 import { Button, EmptyState, ErrorState, IconButton, Input, Kbd, Menu, MenuItem, Skeleton, useToast } from "../../ui";
 import { useGroups, useProfiles } from "./api";
 import { useProfileActions } from "./actions";
-import { ALL_GROUPS, countByGroup, filterProfiles, isNurseryGroupName, isNurseryProfile, isRunning } from "./format";
+import { ALL_GROUPS, countByGroup, filterProfiles, formatDateTime, isNurseryGroupName, isNurseryProfile, isRunning, recentActivityOf } from "./format";
 import { GroupBar } from "./GroupBar";
 import { useLaunch } from "./launch";
 import { computeNurseryBadge, useNurseryWarmupMap, type NurseryBadgeInfo } from "./nurseryStatus";
@@ -117,6 +117,37 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
   const counts = useMemo(() => countByGroup(all), [all]);
   const chosen = useMemo(() => all.filter((p) => selected.has(p.id)), [all, selected]);
   const runningCount = all.filter(isRunning).length;
+  const { lastOpened, lastEdited } = useMemo(() => recentActivityOf(all), [all]);
+
+  const locateRecent = useCallback(
+    (target: Profile) => {
+      setParams(
+        (current) => {
+          const next = new URLSearchParams(current);
+          // Clear conflicting search/group filters if they currently hide the target row
+          if (!visible.some((p) => p.id === target.id)) {
+            next.delete("q");
+            next.delete("g");
+            next.delete("k");
+          }
+          next.set("p", target.id);
+          return next;
+        },
+        { replace: true },
+      );
+      requestAnimationFrame(() => {
+        const rows = document.querySelectorAll<HTMLTableRowElement>("tr[data-profile-id]");
+        for (const r of rows) {
+          if (r.dataset.profileId === target.id) {
+            r.scrollIntoView?.({ block: "center", behavior: "smooth" });
+            r.focus();
+            break;
+          }
+        }
+      });
+    },
+    [setParams, visible],
+  );
 
   const setParam = useCallback(
     (key: string, value: string | null) => {
@@ -313,6 +344,32 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
                   <Kbd>/</Kbd>
                 </span>
               </div>
+              {(lastOpened || lastEdited) && (
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  {lastOpened && (
+                    <button
+                      type="button"
+                      onClick={() => locateRecent(lastOpened)}
+                      title={`点击直接定位到最近一次打开的浏览器（${formatDateTime(lastOpened.last_opened_at)}）`}
+                      className="inline-flex h-7 max-w-60 items-center gap-1.5 rounded-full border border-success/40 bg-success-soft/75 px-2.5 font-medium text-success transition-colors hover:border-success hover:bg-success-soft"
+                    >
+                      <span aria-hidden className="h-2 w-2 shrink-0 rounded-full bg-success" />
+                      <span className="truncate">{`最近打开 · ${lastOpened.name}`}</span>
+                    </button>
+                  )}
+                  {lastEdited && (
+                    <button
+                      type="button"
+                      onClick={() => locateRecent(lastEdited)}
+                      title={`点击直接定位到最近一次修改参数的浏览器（${formatDateTime(lastEdited.last_edited_at || lastEdited.updated_at)}）`}
+                      className="inline-flex h-7 max-w-60 items-center gap-1.5 rounded-full border border-info/40 bg-info-soft/80 px-2.5 font-medium text-info transition-colors hover:border-info hover:bg-info-soft"
+                    >
+                      <span aria-hidden className="h-2 w-2 shrink-0 rounded-full bg-info" />
+                      <span className="truncate">{`最近修改 · ${lastEdited.name}`}</span>
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -396,6 +453,8 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
               nurseryBadges={nurseryBadges}
               onWarmOnce={isNursery ? (p) => void warmOnce(p) : undefined}
               warmingBusyId={warmingBusyId}
+              lastOpenedId={lastOpened?.id ?? null}
+              lastEditedId={lastEdited?.id ?? null}
             />
           )}
         </div>

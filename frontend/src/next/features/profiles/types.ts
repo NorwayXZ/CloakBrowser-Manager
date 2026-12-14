@@ -5,6 +5,7 @@ type Schemas = components["schemas"];
 export type Profile = Schemas["ProfileResponse"] & {
   google_account_count?: number;
   has_google_session_binding?: boolean;
+  last_edited_at?: string | null;
 };
 export type ProfileCreate = Schemas["ProfileCreate"];
 export type ProfileGroup = Schemas["GroupResponse"];

@@ -254,3 +254,66 @@ export function timezoneText(profile: Pick<Profile, "geoip" | "timezone" | "loca
   if (profile.geoip) return "跟随出口 IP";
   return [profile.timezone, profile.locale].filter(Boolean).join(" · ") || "未设置";
 }
+
+function parseIsoMs(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const ms = Date.parse(value);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+/**
+ * Identify the single most recently opened profile and the single most recently
+ * modified profile so the list can frame them with distinct colors and offer
+ * 1-click jump pills at the top of 200+ rows.
+ */
+export function recentActivityOf(profiles: readonly Profile[]): {
+  lastOpened: Profile | null;
+  lastEdited: Profile | null;
+} {
+  let lastOpened: Profile | null = null;
+  let maxOpenedMs = -Infinity;
+  let openedTie = false;
+
+  let lastEdited: Profile | null = null;
+  let maxEditedMs = -Infinity;
+  let editedTie = false;
+
+  const anyExplicitEdit = profiles.some((p) => Boolean(p.last_edited_at));
+
+  for (const profile of profiles) {
+    const openedMs = parseIsoMs(profile.last_opened_at);
+    if (openedMs !== null) {
+      if (openedMs > maxOpenedMs) {
+        maxOpenedMs = openedMs;
+        lastOpened = profile;
+        openedTie = false;
+      } else if (openedMs === maxOpenedMs) {
+        openedTie = true;
+      }
+    }
+
+    const editCandidate = anyExplicitEdit
+      ? profile.last_edited_at
+      : profile.updated_at &&
+          profile.updated_at !== profile.created_at &&
+          profile.updated_at !== profile.last_opened_at &&
+          profile.updated_at !== profile.last_exit_at
+        ? profile.updated_at
+        : null;
+    const editedMs = parseIsoMs(editCandidate);
+    if (editedMs !== null) {
+      if (editedMs > maxEditedMs) {
+        maxEditedMs = editedMs;
+        lastEdited = profile;
+        editedTie = false;
+      } else if (editedMs === maxEditedMs) {
+        editedTie = true;
+      }
+    }
+  }
+
+  return {
+    lastOpened: openedTie ? null : lastOpened,
+    lastEdited: editedTie ? null : lastEdited,
+  };
+}

@@ -321,3 +321,24 @@ def test_delete_profile_cascades_tags(tmp_db: Path):
             "SELECT * FROM profile_tags WHERE profile_id = ?", (p["id"],)
         ).fetchall()
     assert len(rows) == 0
+
+
+def test_last_edited_at_stays_separate_from_open_and_exit(tmp_db: Path):
+    p_edit = db.create_profile("Edited Profile")
+    p_open = db.create_profile("Opened Profile")
+    assert p_edit["last_edited_at"] is None
+    assert p_open["last_edited_at"] is None
+
+    time.sleep(0.01)
+    edited = db.update_profile(p_edit["id"], notes="改了参数")
+    assert edited["last_edited_at"] is not None
+    edited_ts = edited["last_edited_at"]
+
+    time.sleep(0.01)
+    db.mark_profile_opened(p_open["id"], {"ip": "203.0.113.5", "country_code": "US"})
+    db.mark_profile_exit(p_open["id"], "用户关闭")
+
+    after_open = db.get_profile(p_open["id"])
+    assert after_open["last_opened_at"] is not None
+    assert after_open["last_edited_at"] is None
+    assert db.get_profile(p_edit["id"])["last_edited_at"] == edited_ts

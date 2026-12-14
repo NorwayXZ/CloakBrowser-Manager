@@ -1139,4 +1139,42 @@ describe("homepage inline name, exit proxy & IP rotation dashboard", () => {
     expect(within(dialog).getByText("107.127.25.30")).toBeInTheDocument();
     expect(calls(fetchMock, "POST", /\/api\/proxy-rotations\/job-slow\/recheck$/)).toHaveLength(1);
   });
+
+  it("highlights the most recently opened and most recently modified rows with colored frames, badges, and top locator pills", async () => {
+    profiles = [
+      makeProfile({
+        ...AMAZON,
+        last_opened_at: "2026-12-14T10:15:00Z",
+        last_edited_at: null,
+      }),
+      makeProfile({
+        ...ETSY,
+        last_opened_at: "2026-12-10T08:00:00Z",
+        last_edited_at: "2026-12-14T10:20:00Z",
+      }),
+      TEMP,
+    ];
+
+    await renderList();
+
+    const amazonRow = row("Amazon Seller #1");
+    const etsyRow = row("Etsy UK");
+    const tempRow = row("临时甲");
+
+    expect(amazonRow).toHaveAttribute("data-recent", "opened");
+    expect(within(amazonRow).getByText("最近打开")).toBeInTheDocument();
+
+    expect(etsyRow).toHaveAttribute("data-recent", "edited");
+    expect(within(etsyRow).getByText("最近修改")).toBeInTheDocument();
+
+    expect(tempRow).not.toHaveAttribute("data-recent");
+
+    // Filter to "美国账号" (hides Etsy UK), then click the top "最近修改 · Etsy UK" locator pill to jump straight to it
+    const groupNav = screen.getByRole("navigation", { name: "分组" });
+    fireEvent.click(within(groupNav).getByRole("button", { name: /^美国账号/ }));
+    expect(screen.queryByRole("row", { name: "Etsy UK" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "最近修改 · Etsy UK" }));
+    expect(await screen.findByRole("row", { name: "Etsy UK" })).toBeInTheDocument();
+  });
 });

@@ -1,5 +1,5 @@
 import { Activity, ArrowLeftRight, Bug, CheckCircle2, Copy, Eraser, Flame, Link2, MapPin, MonitorPlay, MoreHorizontal, Pencil, Pin, Play, RefreshCw, RotateCcw, Sparkles, Square, Trash2 } from "lucide-react";
-import { lazy, Suspense, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { cn } from "../../shared/lib/cn";
 import { matchesCombo } from "../../shared/lib/hotkeys";
 import { Badge, Button, Checkbox, IconButton, Menu, MenuItem, MenuSeparator, Spinner, StatusDot, Table, TD, TH, THead, TR, useToast } from "../../ui";
@@ -65,6 +65,8 @@ export function ProfileTable({
   nurseryBadges,
   onWarmOnce,
   warmingBusyId,
+  lastOpenedId,
+  lastEditedId,
 }: {
   profiles: Profile[];
   selected: ReadonlySet<string>;
@@ -81,6 +83,8 @@ export function ProfileTable({
   nurseryBadges?: ReadonlyMap<string, NurseryBadgeInfo>;
   onWarmOnce?: (profile: Profile) => void;
   warmingBusyId?: string | null;
+  lastOpenedId?: string | null;
+  lastEditedId?: string | null;
 }) {
   const toast = useToast();
   const [selfCheck, setSelfCheck] = useState<Profile | null>(null);
@@ -90,6 +94,17 @@ export function ProfileTable({
   const bodyRef = useRef<HTMLTableSectionElement>(null);
   const allSelected = profiles.length > 0 && profiles.every((p) => selected.has(p.id));
   const someSelected = !allSelected && profiles.some((p) => selected.has(p.id));
+
+  useEffect(() => {
+    if (!activeId || !bodyRef.current) return;
+    const rows = bodyRef.current.querySelectorAll<HTMLTableRowElement>("tr[data-profile-id]");
+    for (const r of rows) {
+      if (r.dataset.profileId === activeId) {
+        r.scrollIntoView?.({ block: "center", behavior: "smooth" });
+        break;
+      }
+    }
+  }, [activeId]);
 
   const focusRow = (index: number) => {
     const rows = bodyRef.current?.querySelectorAll<HTMLTableRowElement>("tr[data-row]");
@@ -178,16 +193,30 @@ export function ProfileTable({
           const isSelected = selected.has(profile.id);
           const lease = running ? leaseOf(profile) : null;
           const nurseryBadge = nurseryBadges?.get(profile.id);
+          const isLastOpened = Boolean(lastOpenedId && profile.id === lastOpenedId);
+          const isLastEdited = Boolean(lastEditedId && profile.id === lastEditedId);
+          const recentKind = isLastOpened && isLastEdited ? "both" : isLastOpened ? "opened" : isLastEdited ? "edited" : undefined;
+          const recentFrameClass =
+            !isSelected && recentKind === "both"
+              ? "[&>td]:!bg-info-soft/50 [&>td]:shadow-[inset_0_1.5px_0_0_rgb(var(--c-info)/0.65),inset_0_-1.5px_0_0_rgb(var(--c-info)/0.65)] [&>td:first-child]:shadow-[inset_4px_0_0_0_rgb(var(--c-success)),inset_0_1.5px_0_0_rgb(var(--c-info)/0.65),inset_0_-1.5px_0_0_rgb(var(--c-info)/0.65)] [&>td:last-child]:shadow-[inset_-1.5px_0_0_0_rgb(var(--c-info)/0.65),inset_0_1.5px_0_0_rgb(var(--c-info)/0.65),inset_0_-1.5px_0_0_rgb(var(--c-info)/0.65)]"
+              : !isSelected && recentKind === "opened"
+                ? "[&>td]:!bg-success-soft/50 [&>td]:shadow-[inset_0_1.5px_0_0_rgb(var(--c-success)/0.6),inset_0_-1.5px_0_0_rgb(var(--c-success)/0.6)] [&>td:first-child]:shadow-[inset_4px_0_0_0_rgb(var(--c-success)),inset_0_1.5px_0_0_rgb(var(--c-success)/0.6),inset_0_-1.5px_0_0_rgb(var(--c-success)/0.6)] [&>td:last-child]:shadow-[inset_-1.5px_0_0_0_rgb(var(--c-success)/0.6),inset_0_1.5px_0_0_rgb(var(--c-success)/0.6),inset_0_-1.5px_0_0_rgb(var(--c-success)/0.6)]"
+                : !isSelected && recentKind === "edited"
+                  ? "[&>td]:!bg-info-soft/55 [&>td]:shadow-[inset_0_1.5px_0_0_rgb(var(--c-info)/0.6),inset_0_-1.5px_0_0_rgb(var(--c-info)/0.6)] [&>td:first-child]:shadow-[inset_4px_0_0_0_rgb(var(--c-info)),inset_0_1.5px_0_0_rgb(var(--c-info)/0.6),inset_0_-1.5px_0_0_rgb(var(--c-info)/0.6)] [&>td:last-child]:shadow-[inset_-1.5px_0_0_0_rgb(var(--c-info)/0.6),inset_0_1.5px_0_0_rgb(var(--c-info)/0.6),inset_0_-1.5px_0_0_rgb(var(--c-info)/0.6)]"
+                  : "";
           return (
             <TR
               key={profile.id}
               data-row
+              data-profile-id={profile.id}
+              data-recent={recentKind}
               tabIndex={0}
               aria-label={profile.name}
               selected={isSelected}
               className={cn(
                 "cursor-default focus-visible:outline-offset-[-2px]",
-                activeId === profile.id && !isSelected && "bg-surface-2",
+                activeId === profile.id && !isSelected && !recentKind && "[&>td]:bg-surface-2",
+                recentFrameClass,
               )}
               onKeyDown={(event) => onRowKeyDown(event, profile, index)}
               onDoubleClick={(event) => onRowDoubleClick(event, profile)}
@@ -197,8 +226,25 @@ export function ProfileTable({
               </TD>
               <TD className="tabular px-1 text-right text-xs text-fg-3">{index + 1}</TD>
               <TD className="py-2">
-                <div className="flex min-w-0 items-center gap-1.5">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                   <NameField profile={profile} />
+                  {isLastOpened && (
+                    <span className="shrink-0" title={`最近一次打开时间：${formatDateTime(profile.last_opened_at)}`}>
+                      <Badge tone="success" className="h-4 rounded-full px-1.5 text-[11px] font-semibold">
+                        最近打开
+                      </Badge>
+                    </span>
+                  )}
+                  {isLastEdited && (
+                    <span
+                      className="shrink-0"
+                      title={`最近一次修改时间：${formatDateTime(profile.last_edited_at || profile.updated_at)}`}
+                    >
+                      <Badge tone="info" className="h-4 rounded-full px-1.5 text-[11px] font-semibold">
+                        最近修改
+                      </Badge>
+                    </span>
+                  )}
                   {(profile.google_account_count ?? 0) >= 2 && (
                     <span
                       className="shrink-0"
