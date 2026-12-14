@@ -442,7 +442,7 @@ async def test_switch_profile_proxy_api_prechecks_dead_proxy_live_swaps_same_exi
 
             stopped_res = await client.post(
                 f"/api/profiles/{pid}/switch-proxy",
-                json={"proxy": hk_proxy, "reset_identity": True},
+                json={"proxy": hk_proxy, "reset_identity": True, "save_preset_name": "香港直存节点"},
             )
             assert stopped_res.status_code == 200
             sbody = stopped_res.json()
@@ -452,6 +452,8 @@ async def test_switch_profile_proxy_api_prechecks_dead_proxy_live_swaps_same_exi
             assert sbody["requires_restart"] is False
             assert sbody["profile"]["fingerprint_seed"] != seed_before
             assert sbody["profile"]["proxy"] == hk_proxy
+            assert sbody["profile"]["proxy_id"] is not None
+            assert sbody["profile"]["proxy_geo"]["ip"] == "96.250.10.55"
             assert not marker.exists()
             assert db.get_cookie_vault(pid) is None
             assert events == []

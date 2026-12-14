@@ -2,9 +2,10 @@ import { Activity, ArrowLeftRight, Bug, CheckCircle2, Copy, Eraser, Flame, Link2
 import { lazy, Suspense, useRef, useState, type KeyboardEvent, type MouseEvent } from "react";
 import { cn } from "../../shared/lib/cn";
 import { matchesCombo } from "../../shared/lib/hotkeys";
-import { Badge, Button, Checkbox, Dialog, IconButton, Menu, MenuItem, MenuSeparator, Spinner, StatusDot, Table, TD, TH, THead, TR, useToast } from "../../ui";
-import { ProxyIpActions } from "../proxies/ProxyIpActions";
+import { Badge, Button, Checkbox, IconButton, Menu, MenuItem, MenuSeparator, Spinner, StatusDot, Table, TD, TH, THead, TR, useToast } from "../../ui";
+import { ProxyIpRotationDialog } from "../proxies/ProxyIpActions";
 import { AgentLeaseBadge } from "./AgentLeaseBadge";
+import { NameField } from "./NameField";
 import type { NurseryBadgeInfo } from "./nurseryStatus";
 import {
   deviceText,
@@ -197,9 +198,7 @@ export function ProfileTable({
               <TD className="tabular px-1 text-right text-xs text-fg-3">{index + 1}</TD>
               <TD className="py-2">
                 <div className="flex min-w-0 items-center gap-1.5">
-                  <span className="truncate font-medium" title={profile.name}>
-                    {profile.name}
-                  </span>
+                  <NameField profile={profile} />
                   {(profile.google_account_count ?? 0) >= 2 && (
                     <span
                       className="shrink-0"
@@ -242,14 +241,26 @@ export function ProfileTable({
                 </TD>
               )}
               <TD className="py-2">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <span className="truncate font-mono text-xs text-fg" title={proxyHost(profile)}>
-                    {proxyHost(profile)}
-                  </span>
+                <div className="flex min-w-0 items-center gap-1">
                   <button
                     type="button"
                     disabled={isBusy}
                     onClick={() => setSwitchingProxy(profile)}
+                    onDoubleClick={(event) => event.stopPropagation()}
+                    title={`${proxyHost(profile)}（点击直接在主页选择或修改 SOCKS5 / 其他代理 IP）`}
+                    className="group/proxy -ml-1 inline-flex min-w-0 items-center gap-1 rounded px-1 py-0.5 text-left font-mono text-xs text-fg transition-colors hover:bg-surface-2 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/30 disabled:opacity-50"
+                  >
+                    <span className="truncate">{proxyHost(profile)}</span>
+                    <Pencil
+                      className="h-2.5 w-2.5 shrink-0 text-fg-3 opacity-0 transition-opacity group-hover/proxy:opacity-100 group-focus-visible/proxy:opacity-100"
+                      aria-hidden
+                    />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => setSwitchingProxy(profile)}
+                    onDoubleClick={(event) => event.stopPropagation()}
                     title="切换代理并同步 WebRTC / 时区指纹"
                     aria-label={`切换「${profile.name}」的代理`}
                     className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded border border-border bg-surface-2 px-1.5 text-[11px] font-medium text-fg-2 transition-colors hover:border-accent/50 hover:text-accent disabled:opacity-50"
@@ -257,6 +268,20 @@ export function ProfileTable({
                     <ArrowLeftRight className="h-2.5 w-2.5" aria-hidden />
                     换代理
                   </button>
+                  {profile.proxy?.toLowerCase().startsWith("socks5://") && (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => setRotating(profile)}
+                      onDoubleClick={(event) => event.stopPropagation()}
+                      title="打开一键换 IP 看板（刷新当前 SOCKS5 出口 IP 并实测对比）"
+                      aria-label={`一键换 IP「${profile.name}」`}
+                      className="inline-flex h-5 shrink-0 items-center gap-0.5 rounded border border-border bg-surface-2 px-1.5 text-[11px] font-medium text-fg-2 transition-colors hover:border-accent/50 hover:text-accent disabled:opacity-50"
+                    >
+                      <RefreshCw className="h-2.5 w-2.5" aria-hidden />
+                      换IP
+                    </button>
+                  )}
                 </div>
                 <div className="flex min-w-0 items-center gap-1.5 text-xs text-fg-3">
                   <Badge className="h-4 px-1 text-[11px]">{proxyType(profile)}</Badge>
@@ -419,15 +444,7 @@ export function ProfileTable({
       </Suspense>
     )}
     {rotating && (
-      <Dialog
-        open
-        onOpenChange={(open) => !open && setRotating(null)}
-        title={`切换 IP · ${rotating.name}`}
-        description={`当前出口 ${proxyHost(rotating)}`}
-        footer={<Button onClick={() => setRotating(null)}>关闭</Button>}
-      >
-        <ProxyIpActions profileId={rotating.id} />
-      </Dialog>
+      <ProxyIpRotationDialog profile={rotating} onClose={() => setRotating(null)} />
     )}
     </>
   );

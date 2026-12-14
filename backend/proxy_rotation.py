@@ -19,7 +19,59 @@ from . import database as db
 
 VERIFY_SECONDS = 45
 POLL_SECONDS = 3
+REFRESH_TIMEOUT_SECONDS = 30
 TASKS: set[asyncio.Task] = set()
+
+_GEO_KEYS = (
+    "ip",
+    "country",
+    "country_code",
+    "region",
+    "city",
+    "timezone",
+    "suggested_locale",
+    "org",
+    "asn",
+    "source",
+)
+
+
+def _extract_geo(response: object) -> dict | None:
+    ip = getattr(response, "ip", None)
+    if not ip:
+        return None
+    geo: dict[str, object] = {"ip": ip}
+    for key in _GEO_KEYS[1:]:
+        val = getattr(response, key, None)
+        if val is not None:
+            geo[key] = val
+    return geo
+
+
+def _sync_verified_geo(affected_ids: list[str], verified_route: dict, after_geo: dict | None) -> None:
+    """Persist fresh exit GeoIP onto profiles sharing the verified route; clear stale GeoIP on others."""
+    geo_payload = (
+        json.dumps({**after_geo, "connection_mode": "proxy"}, ensure_ascii=False)
+        if after_geo and after_geo.get("ip")
+        else None
+    )
+    now = db._now()
+    with db.get_db() as conn:
+        for affected in affected_ids:
+            row = conn.execute(
+                "SELECT proxy_connection_mode, relay_id FROM profiles WHERE id=?",
+                (affected,),
+            ).fetchone()
+            same_route = bool(
+                row
+                and (row["proxy_connection_mode"] or "direct") == (verified_route.get("proxy_connection_mode") or "direct")
+                and (row["relay_id"] or None) == (verified_route.get("relay_id") or None)
+            )
+            conn.execute(
+                "UPDATE profiles SET proxy_geo_json=?, updated_at=? WHERE id=?",
+                (geo_payload if same_route else None, now, affected),
+            )
+        conn.commit()
 
 
 class RotationError(ValueError):
@@ -106,7 +158,7 @@ def send_refresh(config: dict) -> None:
         for a in addresses: check_address(a[4][0],bool(config.get("allow_local")))
     except RotationError as exc:
         raise RotationError(f"刷新地址解析到受限地址：{exc}") from None
-    remaining = 15-(time.monotonic()-started)
+    remaining = REFRESH_TIMEOUT_SECONDS-(time.monotonic()-started)
     if remaining <= 0: raise TimeoutError()
     # One attempt only: a refresh request must not be automatically replayed.
     raw = socket.create_connection((addresses[0][4][0],port),timeout=remaining)
@@ -114,7 +166,7 @@ def send_refresh(config: dict) -> None:
     timer = None
     try:
         conn.sock = ssl.create_default_context(cafile=certifi.where()).wrap_socket(raw,server_hostname=u.hostname) if u.scheme == "https" else raw
-        remaining = 15-(time.monotonic()-started)
+        remaining = REFRESH_TIMEOUT_SECONDS-(time.monotonic()-started)
         if remaining <= 0: raise TimeoutError()
         stream = conn.sock
         stream.settimeout(remaining)
@@ -235,7 +287,7 @@ async def execute(job_id: str, probe) -> None:
         return
     route = {"proxy":preset["proxy"],"proxy_connection_mode":profile.get("proxy_connection_mode","direct") if profile else "direct",
         "relay_id":profile.get("relay_id") if profile else None}
-    result = {"before_ip":None,"after_ip":None,"request_responded":False,
+    result = {"before_ip":None,"after_ip":None,"before_geo":None,"after_geo":None,"checked_at":None,"request_responded":False,
         "affected_profile_ids":job.get("affected_profile_ids",[]),"shared":job.get("shared",False),"requires_reconnect":True,"do_not_retry":True}
     db.finish_rotation_job(job_id,"running",result)
     def unchanged_route():
@@ -248,37 +300,58 @@ async def execute(job_id: str, probe) -> None:
     async def measure():
         try:
             response = await asyncio.wait_for(probe(route),20)
-            return response.ip
-        except Exception: return None
+            return getattr(response, "ip", None), _extract_geo(response)
+        except Exception: return None, None
     try:
-        result["before_ip"] = await measure()
+        before_ip, before_geo = await measure()
+        result["before_ip"] = before_ip
+        result["before_geo"] = before_geo
         unchanged_route()
         if job["profile_id"]: capabilities(job["proxy_id"],job["profile_id"])
         with db.get_db() as conn:
             conn.execute("UPDATE proxy_rotation_jobs SET attempted_at=? WHERE id=?",(time.time(),job_id));conn.commit()
         result["next_allowed_at"] = time.time()+job.get("cooldown_seconds",config.get("cooldown_seconds",60))
         db.finish_rotation_job(job_id,"running",result)
-        await asyncio.wait_for(asyncio.to_thread(send_refresh,config),20)
-        result["request_responded"] = True
+        refresh_transport_uncertain = False
+        try:
+            await asyncio.wait_for(asyncio.to_thread(send_refresh,config),REFRESH_TIMEOUT_SECONDS + 5)
+            result["request_responded"] = True
+        except (TimeoutError, asyncio.TimeoutError, OSError):
+            # Many cellular/PPPoE rotation gateways hold or drop the control TCP socket
+            # while re-dialing WAN; never replay send_refresh, DO still probe exit IP!
+            refresh_transport_uncertain = True
         db.finish_rotation_job(job_id,"running",result)
         deadline = time.monotonic()+VERIFY_SECONDS
         while True:
-            after = await measure()
+            after, after_geo = await measure()
             result["after_ip"] = after
+            if after_geo:
+                result["after_geo"] = after_geo
+            result["checked_at"] = time.time()
             before = result["before_ip"]
             if before and after and ipaddress.ip_address(before).version==ipaddress.ip_address(after).version and before != after:
                 unchanged_route()
                 if job["profile_id"]: capabilities(job["proxy_id"],job["profile_id"])
-                with db.get_db() as conn:
-                    for affected in result["affected_profile_ids"]:
-                        conn.execute("UPDATE profiles SET proxy_geo_json=NULL WHERE id=?",(affected,))
-                    conn.commit()
+                _sync_verified_geo(result["affected_profile_ids"], route, result.get("after_geo") or {"ip": after})
                 db.finish_rotation_job(job_id,"verified",{**result,"message":"已确认出口 IP 改变；已有网页连接可能仍需重新连接"})
                 return
             if time.monotonic() >= deadline: break
             await asyncio.sleep(POLL_SECONDS)
+        if refresh_transport_uncertain:
+            msg = (
+                f"换 IP 接口响应超时，实测当前出口仍为原 IP（{result['after_ip']}）；若线路拨号较慢，可稍后点「重新实测当前出口」确认"
+                if result["after_ip"] and result["after_ip"] == result["before_ip"]
+                else "换 IP 接口连接超时且暂未测出新出口，请稍后点「重新实测当前出口」确认；未自动重试"
+            )
+            db.finish_rotation_job(job_id,"accepted_unverified",{**result,"message":msg})
+            return
         state = "unchanged" if result["before_ip"] and result["after_ip"]==result["before_ip"] else "accepted_unverified"
-        db.finish_rotation_job(job_id,state,{**result,"message":"切换链接已响应，但尚未确认 IP 改变。请勿连续重复切换"})
+        msg = (
+            f"切换链接已响应，但实测当前出口仍为原 IP（{result['after_ip']}），未换成新 IP。若拨号有延迟可稍后点「重新实测当前出口」"
+            if state == "unchanged"
+            else "切换链接已响应，但尚未确认 IP 改变。请勿连续重复切换"
+        )
+        db.finish_rotation_job(job_id,state,{**result,"message":msg})
     except asyncio.CancelledError:
         db.finish_rotation_job(job_id,"accepted_unverified",{**result,"message":"检查被中断，切换结果未知；不会自动重试刷新链接"})
         raise
@@ -287,6 +360,65 @@ async def execute(job_id: str, probe) -> None:
         message = str(exc) if isinstance(exc,RotationError) else "切换请求或验证失败，请核对配置和供应商状态；未自动重试"
         uncertain = result["request_responded"] or isinstance(exc,(TimeoutError,OSError))
         db.finish_rotation_job(job_id,"accepted_unverified" if uncertain else "failed",{**result,"message":message})
+
+
+async def recheck(job_id: str, probe) -> dict:
+    """Re-probe the proxy's live exit IP for an existing job WITHOUT calling the supplier link."""
+    job = db.get_rotation_job(job_id)
+    if not job:
+        raise ValueError("切换记录不存在")
+    if job["state"] in ("queued", "running"):
+        return job
+    preset = db.get_proxy_preset(job["proxy_id"])
+    if not preset:
+        raise ValueError("关联代理已不存在")
+    profile = db.get_profile(job["profile_id"]) if job.get("profile_id") else None
+    route = {
+        "proxy": preset["proxy"],
+        "proxy_connection_mode": profile.get("proxy_connection_mode", "direct") if profile else "direct",
+        "relay_id": profile.get("relay_id") if profile else None,
+    }
+    try:
+        response = await asyncio.wait_for(probe(route), 20)
+        after = getattr(response, "ip", None)
+        after_geo = _extract_geo(response)
+    except Exception:
+        after, after_geo = None, None
+
+    now_ts = time.time()
+    excluded = {"id", "proxy_id", "profile_id", "request_id", "state", "created_at", "attempted_at", "verification_proxy_id", "verification_profile_id"}
+    base = {k: v for k, v in job.items() if k not in excluded}
+    base["checked_at"] = now_ts
+    before = base.get("before_ip")
+
+    if not after:
+        base["message"] = "刚刚实测代理出口暂不可达（可能仍在重拨中），请过几秒再试"
+        db.finish_rotation_job(job_id, job["state"], base)
+        return db.get_rotation_job(job_id)
+
+    base["after_ip"] = after
+    if after_geo:
+        base["after_geo"] = after_geo
+
+    if before and ipaddress.ip_address(before).version == ipaddress.ip_address(after).version and before != after:
+        affected = base.get("affected_profile_ids") or ([job["profile_id"]] if job.get("profile_id") else [])
+        _sync_verified_geo(affected, route, after_geo or {"ip": after})
+        base["message"] = "已实测确认出口 IP 改变；已有网页连接可能仍需重新连接"
+        db.finish_rotation_job(job_id, "verified", base)
+        return db.get_rotation_job(job_id)
+
+    if before and after == before:
+        next_state = "unchanged" if base.get("request_responded") else job["state"]
+        base["message"] = f"刚刚实测当前出口仍为原 IP（{after}），尚未换成新 IP"
+        db.finish_rotation_job(job_id, next_state, base)
+        return db.get_rotation_job(job_id)
+
+    # before_ip was unknown, but we now have a live exit IP — sync profile display
+    affected = base.get("affected_profile_ids") or ([job["profile_id"]] if job.get("profile_id") else [])
+    _sync_verified_geo(affected, route, after_geo or {"ip": after})
+    base["message"] = f"刚刚实测当前出口为 {after}（切换前原 IP 未记录，请核对是否为新 IP）"
+    db.finish_rotation_job(job_id, job["state"], base)
+    return db.get_rotation_job(job_id)
 
 
 def recover() -> None:

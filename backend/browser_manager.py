@@ -4110,6 +4110,70 @@ class BrowserManager:
                 db.update_profile(profile_id, **db_fields)
         return fresh_fields
 
+    async def _probe_stopped_proxy_geo(
+        self,
+        profile_id: str,
+        updated_profile: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Best-effort exit GeoIP probe when changing a stopped profile's proxy on the homepage."""
+        raw_proxy = updated_profile.get("proxy") or None
+        if not raw_proxy:
+            return None
+        try:
+            proxy = _normalize_proxy(raw_proxy)
+            _validate_proxy(proxy)
+            relay = validate_profile_route(
+                proxy,
+                updated_profile.get("proxy_connection_mode", "direct"),
+                updated_profile.get("relay_id"),
+            )
+        except Exception:
+            return None
+
+        user_data_dir = Path(updated_profile["user_data_dir"])
+        temp_xray: XrayProcess | None = None
+        temp_switch: Socks5ProxySwitch | None = None
+        try:
+            upstream = proxy
+            if relay:
+                temp_xray = await start_xray_proxy(
+                    proxy,
+                    user_data_dir=user_data_dir,
+                    data_dir=self.runtime.data_dir,
+                    relay_link=relay["proxy"],
+                )
+                upstream = temp_xray.browser_proxy
+            elif is_xray_link(proxy):
+                temp_xray = await start_xray_proxy(
+                    proxy,
+                    user_data_dir=user_data_dir,
+                    data_dir=self.runtime.data_dir,
+                )
+                upstream = temp_xray.browser_proxy
+
+            probe = await asyncio.to_thread(
+                probe_proxy,
+                upstream if temp_xray is not None else proxy,
+            )
+            if not probe.ok:
+                return None
+            temp_switch = Socks5ProxySwitch(upstream)
+            geo_proxy = await temp_switch.start()
+            geo = await asyncio.wait_for(fetch_proxy_geo(geo_proxy), timeout=8)
+            if isinstance(geo, dict) and geo.get("ip"):
+                return {**geo, "connection_mode": "proxy"}
+            return None
+        except Exception as exc:
+            logger.debug("Best-effort GeoIP probe on stopped profile %s skipped: %s", profile_id, exc)
+            return None
+        finally:
+            if temp_switch is not None:
+                with suppress(Exception):
+                    await temp_switch.close()
+            if temp_xray is not None:
+                with suppress(Exception):
+                    await temp_xray.close()
+
     async def switch_running_proxy(
         self,
         profile_id: str,
@@ -4134,13 +4198,19 @@ class BrowserManager:
         if running is None:
             if reset_identity:
                 await self._reset_profile_identity(profile_id, updated_profile)
+            stopped_geo = await self._probe_stopped_proxy_geo(profile_id, updated_profile)
+            if stopped_geo and updated_profile.get("geoip"):
+                if stopped_geo.get("timezone"):
+                    updated_profile["timezone"] = stopped_geo["timezone"]
+                if stopped_geo.get("suggested_locale"):
+                    updated_profile["locale"] = stopped_geo["suggested_locale"]
             return {
                 "applied_live": False,
                 "relaunched": False,
                 "was_reset": bool(reset_identity),
                 "region_changed": False,
                 "requires_restart": False,
-                "proxy_geo": None,
+                "proxy_geo": stopped_geo,
             }
 
         raw_proxy = updated_profile.get("proxy") or None

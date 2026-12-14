@@ -267,3 +267,46 @@ async def test_agents_rotate_through_an_opted_in_local_link(app_client,monkeypat
         result=await agent_tools.dispatch(client,"get_proxy_rotation_result",{"job_id":accepted["job"]["id"]})
         assert result["job"]["state"]=="verified" and supplier.hits==["/rotate"]
         assert supplier.url not in json.dumps([caps,accepted,result])
+
+
+@pytest.mark.asyncio
+async def test_refresh_timeout_still_verifies_new_ip_and_recheck_updates_profile_geo(app_client,monkeypatch):
+    from backend import main
+    p=configured()
+    profile=db.create_profile("Homepage Row",proxy=SOCKS)
+    job,_=rotation.reserve(p["id"],"slow-modem",profile["id"])
+    calls=[]
+    def timeout_refresh(c):
+        calls.append(True)
+        raise TimeoutError("modem redialing")
+    monkeypatch.setattr(rotation,"send_refresh",timeout_refresh)
+    monkeypatch.setattr(rotation,"VERIFY_SECONDS",0)
+    # During execute(), modem is still on old IP 66.117.131.115
+    await rotation.execute(
+        job["id"],
+        AsyncMock(side_effect=[
+            SimpleNamespace(ip="66.117.131.115",country="United States",country_code="US"),
+            SimpleNamespace(ip="66.117.131.115",country="United States",country_code="US"),
+        ]),
+    )
+    mid=db.get_rotation_job(job["id"])
+    assert mid["state"]=="accepted_unverified"
+    assert mid["after_ip"]=="66.117.131.115"
+    assert len(calls)==1
+
+    # Seconds later user clicks "重新实测当前出口" -> recheck probes WITHOUT re-calling send_refresh
+    monkeypatch.setattr(
+        main,
+        "_test_proxy",
+        AsyncMock(return_value=SimpleNamespace(ip="107.127.25.30",country="United States",country_code="US",region="California",city="San Jose")),
+    )
+    res=app_client.post(f'/api/proxy-rotations/{job["id"]}/recheck')
+    assert res.status_code==200
+    updated=res.json()
+    assert updated["state"]=="verified"
+    assert updated["before_ip"]=="66.117.131.115"
+    assert updated["after_ip"]=="107.127.25.30"
+    assert len(calls)==1  # never re-triggered supplier link!
+    saved_profile=db.get_profile(profile["id"])
+    assert saved_profile["proxy_geo"]["ip"]=="107.127.25.30"
+    assert saved_profile["proxy_geo"]["city"]=="San Jose"

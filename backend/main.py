@@ -901,6 +901,14 @@ async def switch_profile_proxy(profile_id: str, req: SwitchProxyRequest):
 
     mode = req.proxy_connection_mode or "direct"
     relay_id = (req.relay_id or "").strip() or None if mode == "relay" else None
+    preset_name = (req.save_preset_name or "").strip() or None
+    if preset_name and stored_proxy:
+        scheme = stored_proxy.split("://", 1)[0].lower() if "://" in stored_proxy else "socks5"
+        try:
+            saved_preset = db.create_proxy_preset(preset_name, stored_proxy, scheme)
+            proxy_id = saved_preset["id"]
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     try:
         db.validate_profile_route(stored_proxy, mode, relay_id)
         resolved_proxy_id = db.resolve_proxy_binding(stored_proxy, proxy_id)
@@ -930,7 +938,7 @@ async def switch_profile_proxy(profile_id: str, req: SwitchProxyRequest):
         agent_leases.clear_profile(profile_id)
         agent_pages.forget(profile_id)
 
-    if switch_res.get("relaunched"):
+    if switch_res.get("relaunched") or switch_res.get("proxy_geo"):
         for synced_key in ("timezone", "locale"):
             if candidate.get(synced_key) != existing.get(synced_key):
                 update_fields[synced_key] = candidate.get(synced_key)
@@ -944,6 +952,9 @@ async def switch_profile_proxy(profile_id: str, req: SwitchProxyRequest):
 
     if (switch_res.get("applied_live") or switch_res.get("relaunched")) and switch_res.get("proxy_geo"):
         db.mark_profile_opened(profile_id, switch_res["proxy_geo"])
+        profile = db.get_profile(profile_id) or profile
+    elif switch_res.get("proxy_geo"):
+        db.set_profile_proxy_geo(profile_id, switch_res["proxy_geo"])
         profile = db.get_profile(profile_id) or profile
 
     return SwitchProxyResponse(
@@ -1400,6 +1411,16 @@ async def rotation_result(job_id: str):
     job = db.get_rotation_job(job_id)
     if not job: raise HTTPException(404,"切换记录不存在")
     return job
+
+
+@app.post("/api/proxy-rotations/{job_id}/recheck")
+async def recheck_rotation_result(job_id: str):
+    try:
+        async def probe(route): return await _test_proxy(ProxyTestRequest(**route), include_quality=False)
+        return await proxy_rotation.recheck(job_id, probe)
+    except ValueError as exc:
+        status = 404 if "不存在" in str(exc) else 409
+        raise HTTPException(status, str(exc)) from exc
 
 
 @app.get("/api/proxy-presets/{proxy_id}/rotations")

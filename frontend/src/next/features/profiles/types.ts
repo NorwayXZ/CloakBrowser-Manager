@@ -117,6 +117,7 @@ export interface SwitchProxyInput {
   proxy_connection_mode?: "direct" | "relay";
   relay_id?: string | null;
   reset_identity?: boolean;
+  save_preset_name?: string | null;
 }
 
 export interface SwitchProxyResult {

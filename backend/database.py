@@ -929,6 +929,26 @@ def update_profile(profile_id: str, **fields: Any) -> dict[str, Any] | None:
     return get_profile(profile_id)
 
 
+def set_profile_proxy_geo(profile_id: str, proxy_geo: dict[str, Any] | None) -> None:
+    """Update cached exit GeoIP without touching ``last_opened_at``."""
+    now = _now()
+    with get_db() as conn:
+        conn.execute(
+            """
+            UPDATE profiles
+            SET proxy_geo_json = ?,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                json.dumps(proxy_geo, ensure_ascii=False) if proxy_geo else None,
+                now,
+                profile_id,
+            ),
+        )
+        conn.commit()
+
+
 def mark_profile_opened(profile_id: str, proxy_geo: dict[str, Any] | None = None) -> None:
     now = _now()
     with get_db() as conn:

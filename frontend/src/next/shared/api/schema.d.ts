@@ -1887,6 +1887,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/proxy-rotations/{job_id}/recheck": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Recheck Rotation Result */
+        post: operations["recheck_rotation_result_api_proxy_rotations__job_id__recheck_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/proxy/test": {
         parameters: {
             query?: never;
@@ -3963,6 +3980,8 @@ export interface components {
              * @default false
              */
             reset_identity: boolean;
+            /** Save Preset Name */
+            save_preset_name?: string | null;
         };
         /** SwitchProxyResponse */
         SwitchProxyResponse: {
@@ -7638,6 +7657,37 @@ export interface operations {
         };
     };
     rotation_result_api_proxy_rotations__job_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    recheck_rotation_result_api_proxy_rotations__job_id__recheck_post: {
         parameters: {
             query?: never;
             header?: never;

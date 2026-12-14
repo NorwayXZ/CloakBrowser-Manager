@@ -4,7 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { cn } from "../../shared/lib/cn";
 import { maskProxy } from "../../shared/lib/mask";
 import { Banner, Button, Dialog, FormField, Input, Segmented, Select, Textarea, useToast } from "../../ui";
-import { editorApi, useProxyPresets } from "../editor/api";
+import { editorApi, editorKeys, useProxyPresets } from "../editor/api";
 import { parseProxy, proxyFromParts, type ProxyKind, type ProxyParts, type ProxyScheme } from "../editor/model";
 import { IpQualityPanel } from "../editor/sections/ProxySection";
 import type { ProxyTestResult } from "../editor/types";
@@ -35,6 +35,7 @@ export function SwitchProxyDialog({ profile, onClose }: { profile: Profile; onCl
   const [saving, setSaving] = useState(false);
   const [submittingReset, setSubmittingReset] = useState(false);
   const [confirmingReset, setConfirmingReset] = useState(false);
+  const [savePresetName, setSavePresetName] = useState("");
   const [testResult, setTestResult] = useState<ProxyTestResult | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -92,6 +93,7 @@ export function SwitchProxyDialog({ profile, onClose }: { profile: Profile; onCl
     const parsed = parseProxy(preset.proxy);
     setParts(parsed);
     setProxyId(preset.id);
+    setSavePresetName("");
     if (!preset.proxy.toLowerCase().startsWith("socks5://")) {
       setRouteMode("direct");
       setRelayId(null);
@@ -131,17 +133,22 @@ export function SwitchProxyDialog({ profile, onClose }: { profile: Profile; onCl
     setSubmittingReset(resetIdentity);
     setError(null);
     try {
+      const trimmedPresetName = !proxyId && nextProxy ? savePresetName.trim() || null : null;
       const res = await profilesApi.switchProxy(profile.id, {
         proxy: nextProxy,
         proxy_id: proxyId,
         proxy_connection_mode: routeMode,
         relay_id: routeMode === "relay" ? relayId : null,
         reset_identity: resetIdentity,
+        ...(trimmedPresetName ? { save_preset_name: trimmedPresetName } : {}),
       });
       queryClient.setQueryData<Profile[]>(profileKeys.list, (list) =>
         list ? list.map((p) => (p.id === res.profile.id ? res.profile : p)) : list,
       );
       void queryClient.invalidateQueries({ queryKey: profileKeys.list });
+      if (trimmedPresetName) {
+        void queryClient.invalidateQueries({ queryKey: editorKeys.proxyPresets });
+      }
 
       const exitSummary = [res.proxy_geo?.country, res.proxy_geo?.ip].filter(Boolean).join(" · ");
       if (res.was_reset) {
@@ -176,7 +183,11 @@ export function SwitchProxyDialog({ profile, onClose }: { profile: Profile; onCl
         toast.show({
           tone: "success",
           title: `已更新「${profile.name}」的代理`,
-          description: nextProxy ? maskProxy(nextProxy) : "已改为直连",
+          description: exitSummary
+            ? `新出口 ${exitSummary}`
+            : nextProxy
+              ? maskProxy(nextProxy)
+              : "已改为直连",
         });
       }
       onClose();
@@ -265,7 +276,7 @@ export function SwitchProxyDialog({ profile, onClose }: { profile: Profile; onCl
           </Banner>
         )}
 
-        <FormField label="已保存代理" description="可直接选用在「代理」页存好的节点。">
+        <FormField label="已保存代理" description="在主页直接点选已保存的 SOCKS5 / 其他代理，或在下方直接粘贴新 IP。">
           <Select value={proxyId ?? ""} onChange={(e) => selectPreset(e.target.value)} disabled={saving || testing}>
             <option value="">{presets.length ? "选择已保存的代理…" : "暂无已保存代理（可在下方直接填写或粘贴）"}</option>
             {presets.map((preset) => (
@@ -274,6 +285,30 @@ export function SwitchProxyDialog({ profile, onClose }: { profile: Profile; onCl
               </option>
             ))}
           </Select>
+          {presets.length > 0 && (
+            <div className="mt-2 flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">
+              {presets.map((preset) => {
+                const active = proxyId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    disabled={saving || testing}
+                    onClick={() => selectPreset(preset.id)}
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs transition-colors",
+                      active
+                        ? "border-accent bg-accent/10 font-medium text-accent"
+                        : "border-border bg-surface-2 text-fg-2 hover:border-accent/40 hover:text-fg",
+                    )}
+                  >
+                    <span className="max-w-40 truncate">{preset.name}</span>
+                    <span className="text-[10px] uppercase opacity-75">{preset.mode}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </FormField>
 
         <FormField label="代理方式">
@@ -386,6 +421,17 @@ export function SwitchProxyDialog({ profile, onClose }: { profile: Profile; onCl
             setError(null);
           }}
         />
+
+        {!proxyId && parts.kind !== "none" && nextProxy && (
+          <FormField label="同时存为常用代理（可选）" description="填写名称后，这条代理会顺带存入代理列表，方便其他环境在主页一键复用。">
+            <Input
+              disabled={saving || testing}
+              value={savePresetName}
+              placeholder="例如：美国西雅图家宽 #2（留空则仅改当前环境）"
+              onChange={(e) => setSavePresetName(e.target.value)}
+            />
+          </FormField>
+        )}
 
         <div className="flex flex-wrap items-center gap-2">
           <Button

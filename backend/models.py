@@ -322,6 +322,7 @@ class SwitchProxyRequest(BaseModel):
     proxy_connection_mode: Literal["direct", "relay"] = "direct"
     relay_id: str | None = None
     reset_identity: bool = False
+    save_preset_name: str | None = None
 
 
 class SwitchProxyResponse(BaseModel):

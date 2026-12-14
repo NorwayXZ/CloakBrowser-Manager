@@ -1020,3 +1020,123 @@ describe("nursery isolation", () => {
     expect(screen.getByText(/当前「Amazon Seller #1」正在运行.*接力打开/)).toBeInTheDocument();
   });
 });
+
+describe("homepage inline name, exit proxy & IP rotation dashboard", () => {
+  it("renames a profile directly inline on the homepage without opening the editor", async () => {
+    const { fetchMock } = await renderList([
+      {
+        method: "PUT",
+        path: "/api/profiles/a",
+        respond: (body: unknown) => {
+          const patch = body as { name: string };
+          const updated = { ...AMAZON, name: patch.name };
+          profiles = profiles.map((p) => (p.id === "a" ? updated : p));
+          return updated;
+        },
+      },
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: "修改「Amazon Seller #1」的名称" }));
+    const input = screen.getByRole("textbox", { name: "「Amazon Seller #1」的名称" });
+    fireEvent.change(input, { target: { value: "eoocc3@gmail.com 美国" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    await waitFor(() => {
+      const puts = calls(fetchMock, "PUT", /\/api\/profiles\/a$/);
+      expect(puts).toHaveLength(1);
+      expect(bodyOf(puts[0])).toEqual({ name: "eoocc3@gmail.com 美国" });
+    });
+    expect(await screen.findByRole("row", { name: "eoocc3@gmail.com 美国" })).toBeInTheDocument();
+  });
+
+  it("opens proxy switcher by clicking the exit IP directly on the homepage and updates exit GeoIP immediately", async () => {
+    const { fetchMock } = await renderList([
+      {
+        path: "/api/proxy-presets",
+        respond: [{ id: "p-ca", name: "美国加州家宽", proxy: "socks5://ca:pw@107.127.25.30:1080", mode: "socks5", created_at: "2026-12-14", updated_at: "2026-12-14" }],
+      },
+      { path: "/api/relay-nodes", respond: [] },
+      {
+        method: "POST",
+        path: "/api/profiles/a/switch-proxy",
+        respond: (body: unknown) => {
+          const req = body as { proxy: string; save_preset_name?: string };
+          const updated = makeProfile({
+            ...AMAZON,
+            proxy: req.proxy,
+            proxy_geo: { ip: "107.127.25.30", country: "United States", country_code: "US", region: "California", city: "San Jose" },
+          });
+          profiles = profiles.map((p) => (p.id === "a" ? updated : p));
+          return {
+            ok: true,
+            applied_live: false,
+            relaunched: false,
+            was_reset: false,
+            region_changed: false,
+            requires_restart: false,
+            proxy_geo: updated.proxy_geo,
+            profile: updated,
+          };
+        },
+      },
+    ]);
+
+    // Click the exit IP display itself right in the homepage row
+    fireEvent.click(within(row("Amazon Seller #1")).getByText("203.0.113.24:1080"));
+    const dialog = await screen.findByRole("dialog", { name: /切换代理 · Amazon Seller #1/ });
+
+    // 1-click quick preset chip works directly
+    fireEvent.click(await within(dialog).findByRole("button", { name: /美国加州家宽/ }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "保存代理" }));
+
+    await waitFor(() => {
+      const posts = calls(fetchMock, "POST", /\/api\/profiles\/a\/switch-proxy$/);
+      expect(posts).toHaveLength(1);
+      expect(bodyOf(posts[0])).toMatchObject({ proxy: "socks5://ca:pw@107.127.25.30:1080", proxy_id: "p-ca" });
+    });
+    expect(await within(row("Amazon Seller #1")).findByText("107.127.25.30")).toBeInTheDocument();
+  });
+
+  it("shows an unmistakable IP rotation status board from the homepage row and upgrades on live recheck", async () => {
+    const { fetchMock } = await renderList([
+      {
+        path: "/api/profiles/a/proxy-capabilities",
+        respond: { proxy_id: "p1", can_rotate_ip: true, shared: true, affected_profile_ids: ["a", "e"] },
+      },
+      {
+        path: "/api/proxy-presets/p1/rotations",
+        respond: [
+          {
+            id: "job-slow",
+            state: "accepted_unverified",
+            before_ip: "66.117.131.115",
+            after_ip: "66.117.131.115",
+            message: "换 IP 接口响应超时，实测当前出口仍为原 IP",
+          },
+        ],
+      },
+      {
+        method: "POST",
+        path: "/api/proxy-rotations/job-slow/recheck",
+        respond: {
+          id: "job-slow",
+          state: "verified",
+          before_ip: "66.117.131.115",
+          after_ip: "107.127.25.30",
+          after_geo: { ip: "107.127.25.30", country: "United States", country_code: "US", city: "San Jose" },
+          requires_reconnect: true,
+        },
+      },
+    ]);
+
+    fireEvent.click(within(row("Amazon Seller #1")).getByRole("button", { name: "一键换 IP「Amazon Seller #1」" }));
+    const dialog = await screen.findByRole("dialog", { name: "IP 切换结果" });
+    expect(await within(dialog).findByText("未切换成功 · 当前出口仍是原 IP")).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "重新实测当前出口" }));
+    expect(await within(dialog).findByText("切换成功 · 新出口 IP 已生效")).toBeInTheDocument();
+    expect(within(dialog).getByText("已换新 ✓")).toBeInTheDocument();
+    expect(within(dialog).getByText("107.127.25.30")).toBeInTheDocument();
+    expect(calls(fetchMock, "POST", /\/api\/proxy-rotations\/job-slow\/recheck$/)).toHaveLength(1);
+  });
+});

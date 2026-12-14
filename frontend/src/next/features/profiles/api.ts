@@ -115,6 +115,17 @@ export function useUpdateNotes() {
   });
 }
 
+/** Profile names save straight into the list cache from the homepage row without opening the editor. */
+export function useUpdateName() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, name }: { id: string; name: string }) => profilesApi.update(id, { name }),
+    onSuccess: (saved) => {
+      queryClient.setQueryData<Profile[]>(profileKeys.list, (list) => list?.map((p) => (p.id === saved.id ? saved : p)));
+    },
+  });
+}
+
 export function useCreateGroup() {
   const queryClient = useQueryClient();
   return useMutation({
