@@ -19,6 +19,14 @@ def _make_profile_dir(data_dir: Path, profile_id: str) -> Path:
     root = data_dir / "profiles" / profile_id
     (root / "Default" / "Cache").mkdir(parents=True)
     (root / "Default" / "Cache" / "data_0").write_bytes(b"cache")
+    (root / "Default" / "Service Worker" / "CacheStorage" / "abc").mkdir(parents=True)
+    (root / "Default" / "Service Worker" / "CacheStorage" / "abc" / "blob").write_bytes(b"sw-cache" * 100)
+    (root / "Default" / "Shared Dictionary" / "cache").mkdir(parents=True)
+    (root / "Default" / "Shared Dictionary" / "cache" / "dict").write_bytes(b"dict")
+    (root / "Safe Browsing").mkdir(parents=True)
+    (root / "Safe Browsing" / "UrlSoceng").write_bytes(b"sb")
+    (root / "xray").mkdir(parents=True)
+    (root / "xray" / "xray.log").write_bytes(b"visited-domain")
     (root / "Default" / "Cookies").write_bytes(b"cookie-db")
     (root / "Default" / "Local Storage" / "leveldb").mkdir(parents=True)
     (root / "Default" / "Local Storage" / "leveldb" / "000003.log").write_bytes(b"ls")
@@ -51,6 +59,10 @@ def test_full_backup_contains_data_but_not_caches(data_with_profile):
     assert prefix + "Default/Cookies" in names
     assert prefix + "Default/Local Storage/leveldb/000003.log" in names
     assert prefix + "Default/Cache/data_0" not in names
+    assert prefix + "Default/Service Worker/CacheStorage/abc/blob" not in names
+    assert prefix + "Default/Shared Dictionary/cache/dict" not in names
+    assert prefix + "Safe Browsing/UrlSoceng" not in names
+    assert prefix + "xray/xray.log" not in names
     assert prefix + "SingletonLock" not in names
     assert prefix + "Default/Local Storage/leveldb/LOCK" not in names
     assert manifest["format"] == backups.BACKUP_FORMAT
@@ -123,6 +135,26 @@ def test_auto_snapshots_rotate(tmp_db: Path):
         backups.snapshot_database(tmp_db, keep=2)
     snapshots = [b for b in backups.list_backups(tmp_db) if b.kind == "auto"]
     assert len(snapshots) == 2
+    auto_dir = backups.auto_snapshots_dir(tmp_db)
+    assert not list(auto_dir.glob("*.db-wal"))
+    assert not list(auto_dir.glob("*.db-shm"))
+
+
+def test_slim_backup_archive_strips_legacy_caches_atomically(data_with_profile):
+    data_dir, profile = data_with_profile
+    path = backups.create_full_backup(data_dir)
+    # Inject bloated Service Worker CacheStorage into an existing archive to simulate pre-v0.10.49 zips.
+    with zipfile.ZipFile(path, "a", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            f"profiles/{profile['id']}/Default/Service Worker/CacheStorage/xyz/huge.bin",
+            b"X" * 200_000,
+        )
+    before, after = backups.slim_backup_archive(path)
+    assert after < before
+    with zipfile.ZipFile(path, "r") as zf:
+        names = set(zf.namelist())
+        assert f"profiles/{profile['id']}/Default/Cookies" in names
+        assert f"profiles/{profile['id']}/Default/Service Worker/CacheStorage/xyz/huge.bin" not in names
 
 
 def test_restore_database_snapshot(tmp_db: Path):

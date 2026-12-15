@@ -1,7 +1,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { pinnedFirst, usePinnedProfiles } from "./pins";
 import { CheckCircle2, ChevronDown, Copy, Inbox, Laptop, Pencil, Play, RefreshCw, Search, SearchX, Smartphone, Sparkles, Sprout, Square, Trash2, UserRoundPlus, X } from "lucide-react";
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { request } from "../../shared/api/client";
 import { cn } from "../../shared/lib/cn";
@@ -51,6 +51,7 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const query = params.get("q") ?? "";
+  const deferredQuery = useDeferredValue(query);
   const group = params.get("g") ?? ALL_GROUPS;
   const kind = (params.get("k") as NurseryKind | null) ?? "all";
   const activeId = params.get("p");
@@ -111,12 +112,12 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
   const iosCount = useMemo(() => all.filter((p) => p.platform === "ios").length, [all]);
   const { pinned, toggle: togglePin } = usePinnedProfiles();
   const visible = useMemo(() => {
-    const byGroupAndQuery = filterProfiles(all, query, group);
+    const byGroupAndQuery = filterProfiles(all, deferredQuery, group);
     const byKind = !isNursery || kind === "all"
       ? byGroupAndQuery
       : byGroupAndQuery.filter((p) => (kind === "ios" ? p.platform === "ios" : p.platform !== "ios"));
     return pinnedFirst(byKind, pinned);
-  }, [all, group, isNursery, kind, pinned, query]);
+  }, [all, deferredQuery, group, isNursery, kind, pinned]);
   const counts = useMemo(() => countByGroup(all), [all]);
   const chosen = useMemo(() => all.filter((p) => selected.has(p.id)), [all, selected]);
   const runningCount = all.filter(isRunning).length;
@@ -201,32 +202,41 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
     });
   }, [profiles.data]);
 
-  const toggle = (id: string) =>
-    setSelected((current) => {
-      const next = new Set(current);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
+  const toggle = useCallback(
+    (id: string) =>
+      setSelected((current) => {
+        const next = new Set(current);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      }),
+    [],
+  );
 
-  const toggleAll = () =>
-    setSelected((current) => {
-      const everyVisible = visible.length > 0 && visible.every((p) => current.has(p.id));
-      const next = new Set(current);
-      visible.forEach((p) => (everyVisible ? next.delete(p.id) : next.add(p.id)));
-      return next;
-    });
+  const toggleAll = useCallback(
+    () =>
+      setSelected((current) => {
+        const everyVisible = visible.length > 0 && visible.every((p) => current.has(p.id));
+        const next = new Set(current);
+        visible.forEach((p) => (everyVisible ? next.delete(p.id) : next.add(p.id)));
+        return next;
+      }),
+    [visible],
+  );
 
-  const actions: RowActions = {
-    launch: (profile, mode, options) => void launch([profile], mode, options),
-    stop: (profile) => void stop([profile]),
-    edit: (profile) => navigate(`${basePath}/${profile.id}/edit`),
-    rotateIp: (profile) => navigate(`${basePath}/${encodeURIComponent(profile.id)}/rotate-ip`),
-    openViewer: (profile) => navigate(`${basePath}/${profile.id}/viewer`),
-    duplicate: (profile) => void duplicate([profile]),
-    trash: (profile) => void trash([profile]),
-    burn: (profile) => void burn(profile),
-  };
+  const actions: RowActions = useMemo(
+    () => ({
+      launch: (profile, mode, options) => void launch([profile], mode, options),
+      stop: (profile) => void stop([profile]),
+      edit: (profile) => navigate(`${basePath}/${profile.id}/edit`),
+      rotateIp: (profile) => navigate(`${basePath}/${encodeURIComponent(profile.id)}/rotate-ip`),
+      openViewer: (profile) => navigate(`${basePath}/${profile.id}/viewer`),
+      duplicate: (profile) => void duplicate([profile]),
+      trash: (profile) => void trash([profile]),
+      burn: (profile) => void burn(profile),
+    }),
+    [basePath, burn, duplicate, launch, navigate, stop, trash],
+  );
 
   useHotkeys([
     { combo: "mod+f", handler: () => searchRef.current?.focus() },

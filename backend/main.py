@@ -32,6 +32,7 @@ from fastapi import Body, FastAPI, HTTPException, Request, Response, WebSocket, 
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 import starlette.requests
+from starlette.background import BackgroundTask
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import agent_api, agent_auth, agent_lease, vault_api
@@ -631,6 +632,7 @@ def _profile_response(
     *,
     get_setting_fn: Any = None,
     default_effective_version: str | None = None,
+    prefer_pro: bool | None = None,
 ) -> ProfileResponse:
     status = browser_mgr.get_status(profile["id"], profile)
     stored_geo = profile.get("proxy_geo")
@@ -657,7 +659,11 @@ def _profile_response(
         bound_ver = (profile.get("kernel_version") or "").strip() or read_profile_last_version(
             profile.get("user_data_dir")
         )
-        resolved_ver = resolve_cached_kernel_binary(bound_ver)[1] if bound_ver else None
+        resolved_ver = (
+            resolve_cached_kernel_binary(bound_ver, prefer_pro=prefer_pro)[1]
+            if bound_ver
+            else None
+        )
         seed_ver = (
             resolved_ver
             or bound_ver
@@ -675,6 +681,13 @@ def _profile_response(
     return ProfileResponse(**payload)
 
 
+def _safe_prefer_pro() -> bool | None:
+    try:
+        return kernel.license_key_stored()
+    except Exception:
+        return None
+
+
 @app.get("/api/profiles", response_model=list[ProfileResponse])
 async def list_profiles():
     profiles = db.list_profiles()
@@ -682,11 +695,13 @@ async def list_profiles():
         return []
     seed_settings = db.get_settings_by_prefix("seed_device:")
     default_ver = get_effective_chromium_version()
+    prefer_pro = _safe_prefer_pro()
     return [
         _profile_response(
             profile,
             get_setting_fn=seed_settings.get,
             default_effective_version=default_ver,
+            prefer_pro=prefer_pro,
         )
         for profile in profiles
     ]
@@ -699,11 +714,13 @@ async def list_deleted_profiles():
         return []
     seed_settings = db.get_settings_by_prefix("seed_device:")
     default_ver = get_effective_chromium_version()
+    prefer_pro = _safe_prefer_pro()
     return [
         _profile_response(
             profile,
             get_setting_fn=seed_settings.get,
             default_effective_version=default_ver,
+            prefer_pro=prefer_pro,
         )
         for profile in profiles
     ]
@@ -1682,9 +1699,15 @@ async def download_site_check_report(report_id: str):
         site_checks.load_report(db.DATA_DIR, report_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="找不到这份报告") from exc
-    target = Path(tempfile.mkdtemp(prefix="cbm-report-")) / f"fingerprint-check-{report_id}.zip"
+    tmp_dir = Path(tempfile.mkdtemp(prefix="cbm-report-"))
+    target = tmp_dir / f"fingerprint-check-{report_id}.zip"
     await asyncio.to_thread(site_checks.zip_report, db.DATA_DIR, report_id, target)
-    return FileResponse(target, media_type="application/zip", filename=target.name)
+    return FileResponse(
+        target,
+        media_type="application/zip",
+        filename=target.name,
+        background=BackgroundTask(shutil.rmtree, tmp_dir, True),
+    )
 
 
 @app.delete("/api/site-checks/{report_id}")
@@ -1990,6 +2013,9 @@ def _visible_cloak_running() -> bool:
     )
 
 
+WARMUP_MAX_DAILY_FAILURES = 2
+
+
 async def _warmup_tick() -> None:
     if _warmup_busy() or _visible_cloak_running():
         return
@@ -2003,6 +2029,16 @@ async def _warmup_tick() -> None:
             db.count_warmup_runs_since, profile_id, today, status="ok"
         )
         recent = await asyncio.to_thread(db.list_warmup_runs, profile_id, 50)
+        todays_attempts = [
+            r for r in recent
+            if (r.get("started_at") or "") >= today
+            and (r.get("detail") or {}).get("deferred") != "automation_hours"
+        ]
+        failed_today = sum(1 for r in todays_attempts if r.get("status") == "failed")
+        if failed_today >= WARMUP_MAX_DAILY_FAILURES:
+            # Circuit breaker: stop hammering a dead proxy port every 3 hours all day
+            # and let healthy profiles behind it take their turn.
+            continue
         last_run_at = None
         for run in recent:
             # Window-deferred markers are not attempts; they must not
@@ -2590,6 +2626,8 @@ def _start_evolution_task(profile: dict, trigger: str) -> bool:
 async def _evolution_tick() -> None:
     if _evolution_busy() or evolution.AUTOMATION_LOCK.owner is not None or _visible_cloak_running():
         return
+    if not _automation_window_open():
+        return
     now = datetime.now().astimezone()
     for profile in await asyncio.to_thread(db.list_profiles):
         if not profile.get("evolution_enabled"):
@@ -2768,6 +2806,8 @@ async def delete_backup(kind: str, name: str):
     except backups.BackupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     path.unlink(missing_ok=True)
+    Path(f"{path}-wal").unlink(missing_ok=True)
+    Path(f"{path}-shm").unlink(missing_ok=True)
     return {"ok": True}
 
 
@@ -3750,6 +3790,7 @@ async def _test_proxy(req: ProxyTestRequest, *, include_quality: bool = True):
             await proxy_bridge.close()
         if xray_process is not None:
             await xray_process.close()
+        shutil.rmtree(test_dir, ignore_errors=True)
 
     return ProxyTestResponse(**data)
 

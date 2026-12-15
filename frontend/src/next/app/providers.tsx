@@ -1,9 +1,32 @@
-import { MutationCache, QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { focusManager, MutationCache, QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { PreferencesProvider } from "../features/settings/preferences";
 import { isApiError } from "../shared/api/client";
 import { log } from "../shared/log/logger";
 import { ConfirmProvider, ToastProvider, TooltipProvider } from "../ui";
+
+declare global {
+  interface Window {
+    __cbmPanelHidden?: boolean;
+  }
+}
+
+if (typeof window !== "undefined" && typeof document !== "undefined") {
+  focusManager.setEventListener((handleFocus) => {
+    const syncFocus = () => {
+      const visible = !window.__cbmPanelHidden && document.visibilityState !== "hidden";
+      handleFocus(visible);
+    };
+    window.addEventListener("visibilitychange", syncFocus, false);
+    window.addEventListener("focus", syncFocus, false);
+    window.addEventListener("cbm-panel-visibility", syncFocus, false);
+    return () => {
+      window.removeEventListener("visibilitychange", syncFocus);
+      window.removeEventListener("focus", syncFocus);
+      window.removeEventListener("cbm-panel-visibility", syncFocus);
+    };
+  });
+}
 
 /**
  * Query defaults for the whole panel: retry only what can succeed unchanged

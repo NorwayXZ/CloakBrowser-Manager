@@ -1289,4 +1289,32 @@ describe("homepage inline name, exit proxy & IP rotation dashboard", () => {
     expect(screen.getByRole("row", { name: "苹果手机 WebKit 号" })).toBeInTheDocument();
     expect(screen.getByRole("row", { name: "系统 Chrome 辅助号" })).toBeInTheDocument();
   });
+
+  it("virtualizes large 217-row lists so only visible rows are mounted in the DOM and scrolling mounts deeper rows", async () => {
+    profiles = Array.from({ length: 217 }, (_, idx) =>
+      makeProfile({ id: `virt-${idx + 1}`, name: `账号-${idx + 1}` }),
+    );
+    const clientHeightSpy = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(540);
+    try {
+      await renderList();
+      const table = screen.getByRole("table", { name: "环境列表" });
+      const scroller = table.parentElement as HTMLDivElement;
+
+      const mountedInitial = table.querySelectorAll("tr[data-row]");
+      expect(mountedInitial.length).toBeGreaterThanOrEqual(10);
+      expect(mountedInitial.length).toBeLessThanOrEqual(22);
+      expect(screen.getByRole("row", { name: "账号-1" })).toBeInTheDocument();
+      expect(screen.queryByRole("row", { name: "账号-190" })).not.toBeInTheDocument();
+
+      // Scroll down to row ~190 (190 * 54 = 10260px)
+      Object.defineProperty(scroller, "scrollTop", { value: 9900, writable: true, configurable: true });
+      fireEvent.scroll(scroller);
+
+      expect(await screen.findByRole("row", { name: "账号-190" })).toBeInTheDocument();
+      expect(screen.queryByRole("row", { name: "账号-1" })).not.toBeInTheDocument();
+      expect(table.querySelectorAll("tr[data-row]").length).toBeLessThanOrEqual(22);
+    } finally {
+      clientHeightSpy.mockRestore();
+    }
+  });
 });

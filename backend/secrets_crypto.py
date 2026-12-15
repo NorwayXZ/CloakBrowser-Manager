@@ -62,12 +62,12 @@ def reset_key_cache() -> None:
         _decrypt_token_cached.cache_clear()
 
 
-@functools.lru_cache(maxsize=4096)
-def _decrypt_token_cached(token_str: str) -> str | None:
-    try:
-        return _load_key().decrypt(token_str.encode("ascii")).decode("utf-8")
-    except (InvalidToken, ValueError, UnicodeDecodeError):
-        return None
+_MAX_CACHEABLE_TOKEN_LEN = 8192
+
+
+@functools.lru_cache(maxsize=2048)
+def _decrypt_token_cached(token_str: str) -> str:
+    return _load_key().decrypt(token_str.encode("ascii")).decode("utf-8")
 
 
 def encrypt_value(value: str | None) -> str | None:
@@ -88,7 +88,13 @@ def decrypt_value(value: str | None) -> str | None:
         return value
     if not value.startswith(_PREFIX):
         return value
-    return _decrypt_token_cached(value[len(_PREFIX):])
+    token_str = value[len(_PREFIX):]
+    try:
+        if len(token_str) <= _MAX_CACHEABLE_TOKEN_LEN:
+            return _decrypt_token_cached(token_str)
+        return _load_key().decrypt(token_str.encode("ascii")).decode("utf-8")
+    except (InvalidToken, ValueError, UnicodeDecodeError):
+        return None
 
 
 def encrypt_json(value: object | None) -> str | None:

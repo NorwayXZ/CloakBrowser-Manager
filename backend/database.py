@@ -45,7 +45,7 @@ _WAL_INITIALIZED_PATHS: set[str] = set()
 @contextmanager
 def get_db():
     db_file = str(DB_PATH)
-    conn = sqlite3.connect(db_file)
+    conn = sqlite3.connect(db_file, timeout=15.0)
     conn.row_factory = sqlite3.Row
     if db_file not in _WAL_INITIALIZED_PATHS:
         conn.execute("PRAGMA journal_mode=WAL")
@@ -59,6 +59,7 @@ def get_db():
 
 def init_db():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _WAL_INITIALIZED_PATHS.discard(str(DB_PATH))
     with get_db() as conn:
         conn.executescript("""
             CREATE TABLE IF NOT EXISTS profiles (

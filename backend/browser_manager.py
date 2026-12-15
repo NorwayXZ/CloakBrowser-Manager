@@ -594,7 +594,7 @@ def _cookies_for_playwright(raw: str | None) -> list[dict[str, Any]]:
 
 
 COOKIE_IMPORTER_WORKER_JS = r"""
-const PULL_POLL_MS = 4000;
+const PULL_POLL_MS = 15000;
 const AUTOSAVE_DEBOUNCE_MS = 8000;
 const EXPLICIT_CLEAR_DEBOUNCE_MS = 400;
 
@@ -2658,6 +2658,7 @@ class RunningProfile:
     kernel_version: str | None = None
     user_data_dir: Path | None = None
     uses_pro_seat: bool = True
+    seen_profile_open: bool = True
 
 
 class BrowserManager:
@@ -2706,6 +2707,7 @@ class BrowserManager:
                 continue
             if (
                 not running.headless
+                and running.seen_profile_open
                 and self.runtime.host_os == "macos"
                 and self.runtime.runtime_mode == "native"
                 and isinstance(running.user_data_dir, Path)
@@ -3837,6 +3839,7 @@ class BrowserManager:
                 kernel_version=launched_kernel_ver,
                 user_data_dir=user_data_dir,
                 uses_pro_seat=uses_pro_seat,
+                seen_profile_open=bool(manual_confirmed_open),
             )
             if context is not None:
                 context.on(
@@ -4094,6 +4097,9 @@ class BrowserManager:
                 misses = 0
             elif files_open:
                 seen_open = True
+                live_entry = self.running.get(profile_id)
+                if isinstance(live_entry, RunningProfile):
+                    live_entry.seen_profile_open = True
                 misses = 0
             else:
                 misses += 1
@@ -4191,6 +4197,7 @@ class BrowserManager:
         effective_profile_closed = profile_closed or running.headless
         if (
             not effective_profile_closed
+            and running.seen_profile_open
             and self.runtime.host_os == "macos"
             and self.runtime.runtime_mode == "native"
             and running.browser_process is not None

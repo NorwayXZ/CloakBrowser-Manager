@@ -120,6 +120,27 @@ def test_profile_files_open_reads_lsof(tmp_path: Path):
     assert profile_files_open(42, tmp_path, runner=_lsof("", code=2)) is None
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="tests macOS libproc zero-fork FD inspection")
+def test_profile_files_open_darwin_libproc_spawns_zero_subprocesses(monkeypatch, tmp_path: Path):
+    from backend import session_keeper as sk
+
+    def forbid_subprocess(*_a, **_kw):
+        raise AssertionError("profile_files_open must not spawn lsof on macOS default path")
+
+    monkeypatch.setattr(sk.subprocess, "run", forbid_subprocess)
+    default_dir = tmp_path / "Default"
+    default_dir.mkdir(parents=True)
+    cookie_path = default_dir / "Cookies"
+
+    assert profile_files_open(os.getpid(), tmp_path) is False
+    fd = os.open(cookie_path, os.O_CREAT | os.O_RDWR)
+    try:
+        assert profile_files_open(os.getpid(), tmp_path) is True
+    finally:
+        os.close(fd)
+    assert profile_files_open(os.getpid(), tmp_path) is False
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("readings", "stopped"), [
     ([True, False, False], True),            # closed: two empty checks in a row

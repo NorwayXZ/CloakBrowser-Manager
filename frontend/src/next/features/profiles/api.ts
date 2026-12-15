@@ -97,7 +97,7 @@ export function useLicenseSeat() {
     refetchInterval: (query) => {
       const data = query.state.data;
       if (!data) return 5_000;
-      if (data.releasing || data.state === "releasing_cloud" || data.state === "occupied_local") {
+      if (data.releasing || data.state === "releasing_cloud") {
         return 3_000;
       }
       return 15_000;

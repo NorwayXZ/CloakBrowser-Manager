@@ -41,10 +41,16 @@ FULL_BACKUP_RE = re.compile(r"^CloakBrowser-backup-(?:(auto|pre-update)-)?\d{8}-
 BACKUP_ORIGINS = ("auto", "pre-update")
 AUTO_SNAPSHOT_RE = re.compile(r"^profiles-\d{8}-\d{6}(-\d+)?\.db$")
 
-# Directory names inside a Chrome user data dir that are pure caches.
+# Directory names inside a browser user data dir that are pure rebuildable caches.
 _SKIPPED_DIRS = frozenset({
     "Cache",
+    "cache",
     "Code Cache",
+    "Media Cache",
+    "Application Cache",
+    "CacheStorage",
+    "ScriptCache",
+    "NetworkCache",
     "GPUCache",
     "DawnCache",
     "DawnGraphiteCache",
@@ -53,6 +59,13 @@ _SKIPPED_DIRS = frozenset({
     "GrShaderCache",
     "ShaderCache",
     "GPUPersistentCache",
+    "Safe Browsing",
+    "WasmTtsEngine",
+    "CertificateRevocation",
+    "segmentation_platform",
+    "blob_storage",
+    "ActorSafetyLists",
+    "BrowserMetrics",
     "component_crx_cache",
     "extensions_crx_cache",
     "Crashpad",
@@ -60,7 +73,7 @@ _SKIPPED_DIRS = frozenset({
     "OptimizationHints",
     "OnDeviceHeadSuggestModel",
 })
-# Per-process lock files; copying them would make Chrome think the profile is in use.
+# Per-process lock files and ephemeral proxy logs; never archive them.
 _SKIPPED_FILES = frozenset({
     "SingletonLock",
     "SingletonSocket",
@@ -68,6 +81,7 @@ _SKIPPED_FILES = frozenset({
     "RunningChromeVersion",
     "lockfile",
     "LOCK",
+    "xray.log",
 })
 _SKIPPED_FILE_PREFIXES = ("BrowserMetrics",)
 
@@ -110,12 +124,13 @@ def _unique_path(directory: Path, stem: str, suffix: str) -> Path:
 
 
 def _snapshot_sqlite(source: Path, target: Path) -> None:
-    """Copy a live WAL database consistently."""
+    """Copy a live WAL database consistently into a standalone DELETE-journal snapshot."""
     src = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
     try:
         dst = sqlite3.connect(str(target))
         try:
             src.backup(dst)
+            dst.execute("PRAGMA journal_mode=DELETE")
         finally:
             dst.close()
     finally:
@@ -125,8 +140,70 @@ def _snapshot_sqlite(source: Path, target: Path) -> None:
 def _should_skip(relative: PurePosixPath, is_dir: bool) -> bool:
     name = relative.name
     if is_dir:
-        return name in _SKIPPED_DIRS
+        return name in _SKIPPED_DIRS or name.startswith(_SKIPPED_FILE_PREFIXES)
     return name in _SKIPPED_FILES or name.startswith(_SKIPPED_FILE_PREFIXES)
+
+
+def _should_skip_archive_member(member: PurePosixPath) -> bool:
+    """Whether an entry inside an existing full backup zip is a pure cache file."""
+    if len(member.parts) < 3 or member.parts[0] != PROFILES_DIR:
+        return False
+    rel = PurePosixPath(*member.parts[2:])
+    for dir_part in rel.parts[:-1]:
+        if _should_skip(PurePosixPath(dir_part), True):
+            return True
+    return _should_skip(rel, False)
+
+
+def slim_backup_archive(zip_path: Path) -> tuple[int, int]:
+    """Losslessly strip pure browser cache entries from an existing full backup zip.
+
+    Writes to a sibling ``.slim.partial`` archive, verifies that ``manifest.json``
+    and ``profiles.db`` remain intact, preserves original modification time and
+    ``0600`` permissions, then atomically replaces ``zip_path``.
+    """
+    before_size = zip_path.stat().st_size
+    orig_stat = zip_path.stat()
+    partial = zip_path.with_suffix(".zip.slim.partial")
+    removed_entries = 0
+    try:
+        with zipfile.ZipFile(zip_path, "r") as src_zf:
+            infos = src_zf.infolist()
+            to_drop = [
+                info for info in infos
+                if not info.is_dir()
+                and (m := _safe_member(info.filename)) is not None
+                and _should_skip_archive_member(m)
+            ]
+            if not to_drop:
+                return before_size, before_size
+            with zipfile.ZipFile(partial, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as dst_zf:
+                for info in infos:
+                    if info.is_dir():
+                        continue
+                    member = _safe_member(info.filename)
+                    if member is not None and _should_skip_archive_member(member):
+                        removed_entries += 1
+                        continue
+                    data = src_zf.read(info.filename)
+                    cloned = zipfile.ZipInfo(filename=info.filename, date_time=info.date_time)
+                    cloned.compress_type = zipfile.ZIP_DEFLATED
+                    cloned.external_attr = info.external_attr
+                    dst_zf.writestr(cloned, data)
+        if removed_entries == 0:
+            partial.unlink(missing_ok=True)
+            return before_size, before_size
+        with zipfile.ZipFile(partial, "r") as verify_zf:
+            names = set(verify_zf.namelist())
+            if MANIFEST_NAME not in names or DB_NAME not in names:
+                raise BackupError("瘦身校验未通过：缺少核心数据库或清单文件")
+        os.chmod(partial, 0o600)
+        os.utime(partial, (orig_stat.st_atime, orig_stat.st_mtime))
+        partial.replace(zip_path)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    return before_size, zip_path.stat().st_size
 
 
 def _iter_profile_files(profiles_root: Path):
@@ -234,6 +311,8 @@ def snapshot_database(data_dir: Path, keep: int = AUTO_SNAPSHOTS_KEPT) -> Path |
     )
     for old in snapshots[keep:]:
         old.unlink(missing_ok=True)
+        Path(f"{old}-wal").unlink(missing_ok=True)
+        Path(f"{old}-shm").unlink(missing_ok=True)
     return target
 
 

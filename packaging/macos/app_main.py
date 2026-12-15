@@ -398,7 +398,7 @@ def main() -> int:
 
     from backend.main import app
 
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_config=None)
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_config=None, access_log=False)
     server = uvicorn.Server(config)
     server_thread = threading.Thread(target=server.run, name="manager-server", daemon=True)
     server_thread.start()

@@ -397,7 +397,7 @@ def build_xray_config(link: str, local_port: int, *, relay_link: str | None = No
         final = socks5_outbound(link)
         relay = validate_relay_link(relay_link)
         return {
-            "log": {"loglevel": "warning"},
+            "log": {"access": "none", "loglevel": "warning"},
             "inbounds": [{"tag": "browser-socks", "listen": "127.0.0.1", "port": local_port,
                           "protocol": "socks", "settings": {"auth": "noauth", "udp": False}}],
             "outbounds": [
@@ -411,7 +411,7 @@ def build_xray_config(link: str, local_port: int, *, relay_link: str | None = No
         }
     parsed = parse_xray_link(link)
     return {
-        "log": {"loglevel": "warning"},
+        "log": {"access": "none", "loglevel": "warning"},
         "inbounds": [{
             "tag": "browser-socks",
             "listen": "127.0.0.1",
@@ -751,7 +751,13 @@ async def start_xray_proxy(
     )
     if os.name != "nt":
         config_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
-    log_handle = log_path.open("ab")
+    log_handle = log_path.open("wb")
+    if os.name != "nt":
+        try:
+            log_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
+        except OSError:
+            pass
+    process: asyncio.subprocess.Process | None = None
     try:
         process = await asyncio.create_subprocess_exec(
             str(binary),
@@ -769,6 +775,12 @@ async def start_xray_proxy(
         )
         await _wait_for_xray(process, local_port)
     except BaseException:
+        if process is not None and process.returncode is None:
+            try:
+                process.kill()
+                await process.wait()
+            except Exception:
+                pass
         try:
             log_handle.close()
         except Exception:

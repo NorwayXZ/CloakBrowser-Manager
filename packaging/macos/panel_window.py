@@ -175,6 +175,17 @@ class PanelWindowController(NSObject):
             self._apply_look(str(theme), str(resolved) if resolved is not None else None)
 
     @objc.python_method
+    def _notify_panel_visibility(self, hidden: bool):
+        if self.webview is None or not self.loaded:
+            return
+        flag = "true" if hidden else "false"
+        script = (
+            f"window.__cbmPanelHidden = {flag};"
+            "window.dispatchEvent(new Event('cbm-panel-visibility'));"
+        )
+        self.webview.evaluateJavaScript_completionHandler_(script, None)
+
+    @objc.python_method
     def show(self):
         """Bring the single panel window to the front (create and load it once)."""
         if self.window is None:
@@ -184,9 +195,11 @@ class PanelWindowController(NSObject):
             self.webview.loadRequest_(NSURLRequest.requestWithURL_(NSURL.URLWithString_(self.url)))
         self.window.makeKeyAndOrderFront_(None)
         NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        self._notify_panel_visibility(False)
         logger.info("Panel window shown")
 
     def windowWillClose_(self, _notification):
+        self._notify_panel_visibility(True)
         if self.on_close is not None:
             self.on_close()
 
