@@ -626,7 +626,12 @@ async def auth_logout(request: Request, response: Response):
 # ── Profile CRUD ──────────────────────────────────────────────────────────────
 
 
-def _profile_response(profile: dict) -> ProfileResponse:
+def _profile_response(
+    profile: dict,
+    *,
+    get_setting_fn: Any = None,
+    default_effective_version: str | None = None,
+) -> ProfileResponse:
     status = browser_mgr.get_status(profile["id"], profile)
     stored_geo = profile.get("proxy_geo")
     if not status.get("proxy_geo") and stored_geo and (
@@ -653,8 +658,13 @@ def _profile_response(profile: dict) -> ProfileResponse:
             profile.get("user_data_dir")
         )
         resolved_ver = resolve_cached_kernel_binary(bound_ver)[1] if bound_ver else None
-        seed_ver = resolved_ver or bound_ver or get_effective_chromium_version()
-        device = seed_device.load(db.get_setting, seed_ver, profile.get("fingerprint_seed")) or {}
+        seed_ver = (
+            resolved_ver
+            or bound_ver
+            or (default_effective_version if default_effective_version is not None else get_effective_chromium_version())
+        )
+        setting_lookup = get_setting_fn if get_setting_fn is not None else db.get_setting
+        device = seed_device.load(setting_lookup, seed_ver, profile.get("fingerprint_seed")) or {}
         payload["seed_device"] = {
             "applies": True,
             "model": device.get("model"),
@@ -667,12 +677,36 @@ def _profile_response(profile: dict) -> ProfileResponse:
 
 @app.get("/api/profiles", response_model=list[ProfileResponse])
 async def list_profiles():
-    return [_profile_response(profile) for profile in db.list_profiles()]
+    profiles = db.list_profiles()
+    if not profiles:
+        return []
+    seed_settings = db.get_settings_by_prefix("seed_device:")
+    default_ver = get_effective_chromium_version()
+    return [
+        _profile_response(
+            profile,
+            get_setting_fn=seed_settings.get,
+            default_effective_version=default_ver,
+        )
+        for profile in profiles
+    ]
 
 
 @app.get("/api/profiles/trash", response_model=list[ProfileResponse])
 async def list_deleted_profiles():
-    return [_profile_response(profile) for profile in db.list_deleted_profiles()]
+    profiles = db.list_deleted_profiles()
+    if not profiles:
+        return []
+    seed_settings = db.get_settings_by_prefix("seed_device:")
+    default_ver = get_effective_chromium_version()
+    return [
+        _profile_response(
+            profile,
+            get_setting_fn=seed_settings.get,
+            default_effective_version=default_ver,
+        )
+        for profile in profiles
+    ]
 
 
 def _normalize_profile_cookies(data: dict) -> None:
@@ -3315,12 +3349,11 @@ async def profile_start_page(profile_id: str, request: Request):
 
 @app.get("/api/status", response_model=StatusResponse)
 async def get_system_status():
-    profiles = db.list_profiles()
     return StatusResponse(
         running_count=len(browser_mgr.running),
         app_version=desktop_app_version(),
         binary_version=get_effective_chromium_version(),
-        profiles_total=len(profiles),
+        profiles_total=db.count_profiles(),
         host_os=browser_mgr.runtime.host_os,
         runtime_mode=browser_mgr.runtime.runtime_mode,
         viewer_mode=browser_mgr.runtime.viewer_mode,

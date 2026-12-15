@@ -218,7 +218,7 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
     });
 
   const actions: RowActions = {
-    launch: (profile, mode) => void launch([profile], mode),
+    launch: (profile, mode, options) => void launch([profile], mode, options),
     stop: (profile) => void stop([profile]),
     edit: (profile) => navigate(`${basePath}/${profile.id}/edit`),
     rotateIp: (profile) => navigate(`${basePath}/${encodeURIComponent(profile.id)}/rotate-ip`),

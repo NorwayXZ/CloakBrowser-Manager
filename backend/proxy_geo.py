@@ -336,7 +336,18 @@ def exit_ip_spread(results: list[dict[str, Any]]) -> tuple[list[str], bool]:
     return ips, any(count > 1 for count in families.values())
 
 
-async def fetch_proxy_geo(proxy: str | None) -> dict[str, Any]:
+FAST_SECOND_VOTE_GRACE_SECONDS = 0.06
+
+
+async def fetch_proxy_geo(proxy: str | None, *, fast: bool = False) -> dict[str, Any]:
+    """Query external GeoIP providers for ``proxy``'s exit IP, timezone, and locale.
+
+    When ``fast=True`` (used during browser launch), all providers still race in
+    parallel, but as soon as the first valid exit IP arrives and has a timezone
+    (verified/enriched by the local offline MaxMind GeoLite2 database in <1 ms),
+    remaining slower HTTP lookups are cancelled immediately instead of waiting
+    up to 8 seconds for the slowest endpoint.
+    """
     errors: list[str] = []
     async with httpx.AsyncClient(
         proxy=proxy,
@@ -360,13 +371,54 @@ async def fetch_proxy_geo(proxy: str | None) -> dict[str, Any]:
             except (httpx.HTTPError, ValueError, ProxyGeoError) as exc:
                 return None, f"{provider.__name__}: {type(exc).__name__}"
 
-        # All sites at once: the slowest one sets the time, not their sum.
-        # Each still uses its own connection, so a rotating exit shows up.
-        for result, error in await asyncio.gather(*(ask(provider) for provider in providers)):
-            if result is not None:
-                results.append(result)
-            if error is not None:
-                errors.append(error)
+        if not fast:
+            # All sites at once: the slowest one sets the time, not their sum.
+            # Each still uses its own connection, so a rotating exit shows up.
+            for result, error in await asyncio.gather(*(ask(provider) for provider in providers)):
+                if result is not None:
+                    results.append(result)
+                if error is not None:
+                    errors.append(error)
+        else:
+            pending: set[asyncio.Task[tuple[dict[str, Any] | None, str | None]]] = {
+                asyncio.create_task(ask(provider)) for provider in providers
+            }
+            local_fast: dict[str, Any] | None = None
+            try:
+                while pending:
+                    done, pending = await asyncio.wait(
+                        pending, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    for task in done:
+                        result, error = task.result()
+                        if result is not None:
+                            results.append(result)
+                            if local_fast is None and result.get("ip"):
+                                local_fast = _maxmind_lookup(str(result["ip"]))
+                        if error is not None:
+                            errors.append(error)
+                    if results and (
+                        local_fast is not None
+                        or any(r.get("timezone") for r in results)
+                    ):
+                        # Drain any sibling answer that already arrived within a
+                        # tiny grace window without holding up the launch.
+                        if pending and local_fast is None and FAST_SECOND_VOTE_GRACE_SECONDS > 0:
+                            extra_done, pending = await asyncio.wait(
+                                pending, timeout=FAST_SECOND_VOTE_GRACE_SECONDS
+                            )
+                            for task in extra_done:
+                                result, error = task.result()
+                                if result is not None:
+                                    results.append(result)
+                                if error is not None:
+                                    errors.append(error)
+                        break
+            finally:
+                if pending:
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
 
     if results:
         exit_ips, rotating = exit_ip_spread(results)

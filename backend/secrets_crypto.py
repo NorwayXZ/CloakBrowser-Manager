@@ -10,6 +10,7 @@ migrate automatically on the next write.
 from __future__ import annotations
 
 import base64
+import functools
 import json
 import os
 import secrets
@@ -58,6 +59,15 @@ def reset_key_cache() -> None:
     global _key
     with _lock:
         _key = None
+        _decrypt_token_cached.cache_clear()
+
+
+@functools.lru_cache(maxsize=4096)
+def _decrypt_token_cached(token_str: str) -> str | None:
+    try:
+        return _load_key().decrypt(token_str.encode("ascii")).decode("utf-8")
+    except (InvalidToken, ValueError, UnicodeDecodeError):
+        return None
 
 
 def encrypt_value(value: str | None) -> str | None:
@@ -78,13 +88,7 @@ def decrypt_value(value: str | None) -> str | None:
         return value
     if not value.startswith(_PREFIX):
         return value
-    try:
-        token = value[len(_PREFIX):].encode("ascii")
-        return _load_key().decrypt(token).decode("utf-8")
-    except (InvalidToken, ValueError, UnicodeDecodeError):
-        # Corrupt or key-mismatched value: do not crash, but do not return
-        # garbage either — return None so callers treat it as "unset".
-        return None
+    return _decrypt_token_cached(value[len(_PREFIX):])
 
 
 def encrypt_json(value: object | None) -> str | None:

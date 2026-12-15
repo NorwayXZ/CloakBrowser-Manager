@@ -14,6 +14,7 @@ _INSTALLED_KERNEL_RE = re.compile(r"^chromium-(\d+(?:\.\d+){3,4})(-pro)?$")
 _LAST_VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,4}$")
 _KERNEL_SCAN_CACHE: dict[tuple[str, bool], tuple[float, list[tuple[int, tuple[int, ...], str, Path]]]] = {}
 _KERNEL_SCAN_TTL = 2.0
+_LAST_VERSION_CACHE: dict[str, tuple[int, int, str | None]] = {}
 
 
 @dataclass(frozen=True)
@@ -108,11 +109,23 @@ def read_profile_last_version(user_data_dir: str | os.PathLike[str] | None) -> s
     """Read Chromium's ``Last Version`` marker from an existing profile folder."""
     if not user_data_dir:
         return None
+    marker = Path(user_data_dir) / "Last Version"
+    key = os.fspath(marker)
     try:
-        raw = (Path(user_data_dir) / "Last Version").read_text(encoding="utf-8", errors="ignore").strip()
+        st = marker.stat()
+    except OSError:
+        _LAST_VERSION_CACHE.pop(key, None)
+        return None
+    cached = _LAST_VERSION_CACHE.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    try:
+        raw = marker.read_text(encoding="utf-8", errors="ignore").strip()
     except OSError:
         return None
-    return raw if _LAST_VERSION_RE.fullmatch(raw) else None
+    parsed = raw if _LAST_VERSION_RE.fullmatch(raw) else None
+    _LAST_VERSION_CACHE[key] = (st.st_mtime_ns, st.st_size, parsed)
+    return parsed
 
 
 def _executable_inside_kernel_dir(kernel_dir: Path) -> Path | None:

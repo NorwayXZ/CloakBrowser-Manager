@@ -24,11 +24,12 @@ import {
   seatFreeInfo,
   timezoneText,
 } from "./format";
+import type { LaunchOptions } from "./launch";
 import { NoteField } from "./NoteField";
 import type { LaunchMode, Profile } from "./types";
 
 export interface RowActions {
-  launch: (profile: Profile, mode: LaunchMode) => void;
+  launch: (profile: Profile, mode: LaunchMode, options?: LaunchOptions) => void;
   stop: (profile: Profile) => void;
   edit: (profile: Profile) => void;
   rotateIp: (profile: Profile) => void;
@@ -437,6 +438,15 @@ export function ProfileTable({
                     {running && profile.launch_mode === "debug" && profile.cdp_url && (
                       <MenuItem icon={<Link2 className="h-4 w-4" />} onSelect={() => copyCdp(profile)}>
                         复制 CDP 地址
+                      </MenuItem>
+                    )}
+                    {!running && (
+                      <MenuItem
+                        icon={<CheckCircle2 className="h-4 w-4" />}
+                        onSelect={() => actions.launch(profile, "manual", { forceDialog: true })}
+                        disabled={isBusy}
+                      >
+                        打开前检查
                       </MenuItem>
                     )}
                     {!running && (

@@ -246,7 +246,7 @@ describe("selection and keyboard", () => {
 });
 
 describe("launching", () => {
-  it("checks first, then opens in daily mode after confirmation", async () => {
+  it("opens immediately in one click when daily check can launch and no seat conflict exists", async () => {
     const { fetchMock } = await renderList([
       { path: /\/api\/profiles\/e\/preflight/, respond: WARN },
       { method: "POST", path: "/api/profiles/e/launch", respond: () => {
@@ -255,6 +255,22 @@ describe("launching", () => {
       } },
     ]);
     fireEvent.click(screen.getByRole("button", { name: "打开「Etsy UK」" }));
+    await waitFor(() => expect(bodyOf(calls(fetchMock, "POST", /\/e\/launch$/)[0])).toEqual({ launch_mode: "manual" }));
+    expect(screen.queryByRole("dialog", { name: "打开前检查" })).not.toBeInTheDocument();
+    expect(await screen.findByText("已打开「Etsy UK」")).toBeInTheDocument();
+    expect(await screen.findByText("运行中", { selector: "span" })).toBeInTheDocument();
+  });
+
+  it("shows preflight dialog when explicitly chosen from the more-actions menu", async () => {
+    const { fetchMock } = await renderList([
+      { path: /\/api\/profiles\/e\/preflight/, respond: WARN },
+      { method: "POST", path: "/api/profiles/e/launch", respond: () => {
+        profiles = profiles.map((p) => (p.id === "e" ? { ...p, status: "running", launch_mode: "manual" } : p));
+        return { profile_id: "e", status: "running", runtime_mode: "native", viewer_mode: "native-window", launch_mode: "manual" };
+      } },
+    ]);
+    openMenu(screen.getByRole("button", { name: "「Etsy UK」的更多操作" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "打开前检查" }));
     const dialog = await screen.findByRole("dialog", { name: "打开前检查" });
     expect(String(calls(fetchMock, "GET", /preflight/)[0]?.[0])).toContain("launch_mode=manual");
     expect(dialog).toHaveTextContent("还没有保存的代理 GeoIP 结果");
@@ -297,7 +313,6 @@ describe("launching", () => {
       } },
     ]);
     fireEvent.click(screen.getByRole("button", { name: "打开「Etsy UK」" }));
-    fireEvent.click(within(await screen.findByRole("dialog", { name: "打开前检查" })).getByRole("button", { name: "继续启动" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/profiles/e/viewer"));
     expect(await screen.findByRole("button", { name: "关闭浏览器" })).toBeInTheDocument();
   });
@@ -334,7 +349,6 @@ describe("launching", () => {
       { method: "POST", path: "/api/profiles/e/launch", status: 409, respond: { detail: "CloakBrowser 授权服务器连接失败" } },
     ]);
     fireEvent.click(screen.getByRole("button", { name: "打开「Etsy UK」" }));
-    fireEvent.click(within(await screen.findByRole("dialog", { name: "打开前检查" })).getByRole("button", { name: "继续启动" }));
     expect(await screen.findByText("「Etsy UK」没能打开")).toBeInTheDocument();
     expect(screen.getByText("CloakBrowser 授权服务器连接失败")).toBeInTheDocument();
   });

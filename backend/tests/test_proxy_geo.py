@@ -104,6 +104,46 @@ async def test_lookup_adds_the_local_maxmind_answer(monkeypatch):
     assert "MaxMind GeoLite2" in chosen["source"]
 
 
+@pytest.mark.asyncio
+async def test_fast_lookup_returns_on_first_valid_provider_without_waiting_for_stragglers(monkeypatch):
+    cancelled: list[str] = []
+
+    def local(ip: str) -> dict:
+        return _r(proxy_geo.MAXMIND_SOURCE, "Asia/Taipei", ip=ip)
+
+    async def fast_provider(_client):
+        await asyncio.sleep(0.01)
+        return _r("ipinfo.io", "Asia/Taipei", ip="198.51.100.7", org="AS1 Fast")
+
+    def make_slow(name: str):
+        async def slow_provider(_client):
+            try:
+                await asyncio.sleep(5.0)
+                return _r(name, "Asia/Taipei", ip="198.51.100.7")
+            except asyncio.CancelledError:
+                cancelled.append(name)
+                raise
+
+        slow_provider.__name__ = f"_fetch_{name}"
+        return slow_provider
+
+    monkeypatch.setattr(proxy_geo, "_maxmind_lookup", local)
+    monkeypatch.setattr(proxy_geo, "_fetch_ipinfo", fast_provider)
+    monkeypatch.setattr(proxy_geo, "_fetch_ipwho", make_slow("ipwho.is"))
+    monkeypatch.setattr(proxy_geo, "_fetch_ipwhois_app", make_slow("ipwhois.app"))
+    monkeypatch.setattr(proxy_geo, "_fetch_ip_api", make_slow("ip-api.com"))
+    monkeypatch.setattr(proxy_geo, "_fetch_ipapi", make_slow("ipapi.co"))
+
+    started = asyncio.get_running_loop().time()
+    chosen = await proxy_geo.fetch_proxy_geo(None, fast=True)
+    elapsed = asyncio.get_running_loop().time() - started
+
+    assert elapsed < 0.5
+    assert chosen["ip"] == "198.51.100.7"
+    assert chosen["timezone"] == "Asia/Taipei"
+    assert len(cancelled) == 4
+
+
 def test_maxmind_lookup_without_a_usable_database(monkeypatch, tmp_path):
     assert proxy_geo._maxmind_lookup("216.40.87.15") is None  # no database (conftest)
     broken = tmp_path / "GeoLite2-City.mmdb"

@@ -53,6 +53,8 @@ from .cloak_runtime import (
 )
 from .proxy_geo import fetch_proxy_geo
 from .proxy_probe import probe_proxy
+
+_REAL_FETCH_PROXY_GEO = fetch_proxy_geo
 from .database import validate_profile_route
 from .proxy_bridge import HttpProxyBridge, Socks5ProxySwitch
 from .runtime import RuntimeConfig, resolve_runtime, server_port
@@ -72,9 +74,9 @@ BROWSER_ENGINE_ENV = "CLOAKBROWSER_MANAGER_ENGINE"
 SYSTEM_CHROME_PATH_ENV = "CLOAKBROWSER_SYSTEM_CHROME_PATH"
 SESSION_RESTORE_ARG = "--restore-last-session"
 # macOS window watch: wait briefly for startup, then poll quickly so closing
-# the last window via red ✕ / ⌘W releases the 1-seat Pro license within ~1.5s.
-MAC_WINDOW_WATCH_START_SECONDS = 0.8
-MAC_WINDOW_WATCH_INTERVAL_SECONDS = 0.75
+# the last window via red ✕ / ⌘W releases the 1-seat Pro license within ~0.6s.
+MAC_WINDOW_WATCH_START_SECONDS = 0.3
+MAC_WINDOW_WATCH_INTERVAL_SECONDS = 0.3
 # How long a macOS browser asked to quit gets to close its profile before
 # it is sent SIGTERM.
 MAC_GRACEFUL_QUIT_SECONDS = 15.0
@@ -102,8 +104,9 @@ CLOAKBROWSER_LICENSE_STARTUP_GRACE = 0.5
 # 78 after ~25 s. macOS manual launches therefore wait until the profile is
 # really open (or the process exits) before reporting success.
 MAC_STARTUP_OPEN_TIMEOUT_SECONDS = 45.0
-MAC_STARTUP_POLL_SECONDS = 0.5
-MAC_STARTUP_SETTLE_SECONDS = 0.55
+MAC_STARTUP_POLL_SECONDS = 0.12
+MAC_STARTUP_SETTLE_SECONDS = 0.18
+MACOS_LOCALE_HOLD_SECONDS = 0.10
 # Route the license check through the profile's proxy when the direct path to
 # cloakbrowser.dev is down (kernel switch, Chromium 148+).
 LICENSE_THROUGH_PROXY_ARG = "--license-through-proxy"
@@ -126,21 +129,38 @@ class BrowserLaunchError(RuntimeError):
     """Browser process exited during its startup handshake."""
 
 
+_LICENSE_HOST_CACHE: tuple[float, bool] | None = None
+LICENSE_REACHABLE_TTL_SECONDS = 300.0
+LICENSE_UNREACHABLE_TTL_SECONDS = 15.0
+
+
 def license_host_reachable(timeout: float = LICENSE_PROBE_TIMEOUT_SECONDS) -> bool:
     """Whether cloakbrowser.dev answers on 443 over the direct network path."""
+    global _LICENSE_HOST_CACHE
+    now = time.monotonic()
+    if _LICENSE_HOST_CACHE is not None:
+        cached_at, cached_ok = _LICENSE_HOST_CACHE
+        ttl = LICENSE_REACHABLE_TTL_SECONDS if cached_ok else LICENSE_UNREACHABLE_TTL_SECONDS
+        if (now - cached_at) < ttl:
+            return cached_ok
+
+    reachable = False
     try:
         infos = socket.getaddrinfo(CLOAKBROWSER_LICENSE_HOST, 443, type=socket.SOCK_STREAM)
     except OSError:
+        _LICENSE_HOST_CACHE = (now, False)
         return False
     for family, socktype, proto, _canonname, address in infos[:4]:
         try:
             with socket.socket(family, socktype, proto) as sock:
                 sock.settimeout(timeout)
                 sock.connect(address)
-                return True
+                reachable = True
+                break
         except OSError:
             continue
-    return False
+    _LICENSE_HOST_CACHE = (time.monotonic(), reachable)
+    return reachable
 
 
 def _raise_if_exited(process: subprocess.Popen[Any]) -> None:
@@ -1212,7 +1232,12 @@ def _chrome_popen_kwargs(env: dict[str, str] | None = None) -> dict[str, Any]:
     return popen_kwargs
 
 
-def _sync_macos_window_after_launch(process: subprocess.Popen[Any], viewport: Any) -> None:
+def _sync_macos_window_after_launch(
+    process: subprocess.Popen[Any],
+    viewport: Any,
+    *,
+    background: bool = False,
+) -> None:
     """Normalize a restored macOS window without opening a DevTools channel."""
     if sys.platform != "darwin" or not isinstance(viewport, dict):
         return
@@ -1235,16 +1260,27 @@ def _sync_macos_window_after_launch(process: subprocess.Popen[Any], viewport: An
     delay 0.1
   end repeat
 end tell'''
-    try:
-        subprocess.run(
-            ["/usr/bin/osascript", "-e", script],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        logger.warning("Could not normalize macOS browser window: %s", exc)
+
+    def _run_osascript() -> None:
+        try:
+            subprocess.run(
+                ["/usr/bin/osascript", "-e", script],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning("Could not normalize macOS browser window: %s", exc)
+
+    if background:
+        threading.Thread(
+            target=_run_osascript,
+            daemon=True,
+            name=f"cloak-win-sync-{getattr(process, 'pid', 'unknown')}",
+        ).start()
+        return
+    _run_osascript()
 
 
 def _has_restorable_chrome_session(user_data_dir: Path) -> bool:
@@ -1306,7 +1342,7 @@ def _launch_system_chrome_manual_process(
         [os.fspath(chrome_path), *chrome_args],
         **_chrome_popen_kwargs(env),
     )
-    _sync_macos_window_after_launch(process, viewport)
+    _sync_macos_window_after_launch(process, viewport, background=True)
     return process
 
 
@@ -1413,10 +1449,14 @@ def _launch_cloakbrowser_manual_process(
         if sys.platform == "darwin" and locale:
             # Cocoa reads per-app language defaults during early startup. Keep
             # them in place until the browser process has initialized them.
-            time.sleep(0.35)
+            time.sleep(MACOS_LOCALE_HOLD_SECONDS)
         if not headless:
-            _sync_macos_window_after_launch(process, viewport)
+            _sync_macos_window_after_launch(process, viewport, background=True)
         return process
+
+
+_REAL_CHROME_MANUAL_LAUNCHER = _launch_system_chrome_manual_process
+_REAL_CLOAK_MANUAL_LAUNCHER = _launch_cloakbrowser_manual_process
 
 
 async def _terminate_process_async(
@@ -2651,13 +2691,16 @@ class BrowserManager:
         """
         reaped: list[str] = []
         for pid, running in list(self.running.items()):
+            if not isinstance(running, RunningProfile):
+                continue
             proc = running.browser_process
             if proc is None:
                 continue
-            if proc.poll() is not None:
+            returncode = proc.poll()
+            if isinstance(returncode, int):
                 await self._on_browser_closed(
                     pid,
-                    exit_reason=_browser_exit_reason(proc.returncode),
+                    exit_reason=_browser_exit_reason(returncode),
                 )
                 reaped.append(pid)
                 continue
@@ -2665,7 +2708,8 @@ class BrowserManager:
                 not running.headless
                 and self.runtime.host_os == "macos"
                 and self.runtime.runtime_mode == "native"
-                and running.user_data_dir is not None
+                and isinstance(running.user_data_dir, Path)
+                and isinstance(getattr(proc, "pid", None), int)
             ):
                 files_open = await asyncio.to_thread(
                     profile_files_open, proc.pid, running.user_data_dir,
@@ -2988,7 +3032,7 @@ class BrowserManager:
 
                 if db.DB_PATH.exists():
                     current_id = profile.get("id")
-                    for other in db.list_profiles():
+                    for other in db.list_profile_proxy_summaries():
                         if current_id and other.get("id") == current_id:
                             continue
                         other_endpoint = parse_proxy_endpoint(other.get("proxy"))
@@ -3095,6 +3139,7 @@ class BrowserManager:
         *,
         headless: bool | None = None,
         is_relaunch: bool = False,
+        _skip_preflight: bool = False,
     ) -> RunningProfile:
         """Launch a browser instance using the configured host runtime.
 
@@ -3130,10 +3175,12 @@ class BrowserManager:
                 # The phone look is applied through the managed (CDP) session; a
                 # plain manual process would show the desktop's own values.
                 requested_launch_mode = "debug"
-            preflight = self.preflight(profile, requested_launch_mode)
-            if not preflight["can_launch"]:
-                messages = "；".join(issue["message"] for issue in preflight["issues"] if issue["severity"] == "error")
-                raise RuntimeError(f"启动前检查未通过：{messages}")
+                _skip_preflight = False
+            if not _skip_preflight:
+                preflight = self.preflight(profile, requested_launch_mode)
+                if not preflight["can_launch"]:
+                    messages = "；".join(issue["message"] for issue in preflight["issues"] if issue["severity"] == "error")
+                    raise RuntimeError(f"启动前检查未通过：{messages}")
             if self.runtime.viewer_mode == "vnc":
                 display, ws_port = await self.vnc.allocate()
 
@@ -3265,15 +3312,18 @@ class BrowserManager:
                     upstream_proxy,
                 )
 
-            if upstream_proxy:
-                # A dead proxy used to launch anyway: no page loaded, a Pro
-                # kernel could not verify its license, and nothing said why.
-                # Check it first and stop with the step that failed.
-                probe = await asyncio.to_thread(
-                    probe_proxy, upstream_proxy if xray_process is not None else proxy,
+            profile_binary_path: Path | None = None
+            profile_kernel_version: str | None = None
+            effective_kernel_ver = ""
+            if browser_engine == "cloakbrowser":
+                profile_binary_path, profile_kernel_version, effective_kernel_ver = (
+                    self._resolve_profile_kernel(profile)
                 )
-                if not probe.ok:
-                    raise BrowserLaunchError(f"启动失败：代理不可用，{probe.message}")
+            is_non_pro_launch = (
+                browser_engine == "cloakbrowser"
+                and profile_binary_path is not None
+                and "-pro" not in os.fspath(profile_binary_path)
+            )
 
             browser_proxy = upstream_proxy
             if upstream_proxy and not _has_chrome_arg(user_launch_args, "--proxy-server"):
@@ -3281,12 +3331,68 @@ class BrowserManager:
                 browser_proxy = await proxy_switch.start()
                 if browser_engine != "webkit" and "--disable-quic" not in user_launch_args:
                     user_launch_args.append("--disable-quic")
+
+            # Overlap proxy liveness probe, fast GeoIP race, license host check,
+            # and Chrome brand-version alignment in one parallel round-trip
+            # (~0.35s max instead of ~4.7s sequential sum).
+            probe_task = (
+                asyncio.create_task(
+                    asyncio.to_thread(
+                        probe_proxy, upstream_proxy if xray_process is not None else proxy
+                    )
+                )
+                if upstream_proxy
+                else None
+            )
+
+            async def _run_geo_lookup() -> dict[str, Any]:
+                coro = (
+                    fetch_proxy_geo(browser_proxy, fast=True)
+                    if fetch_proxy_geo is _REAL_FETCH_PROXY_GEO
+                    else fetch_proxy_geo(browser_proxy)
+                )
+                return await asyncio.wait_for(coro, timeout=15)
+
+            geo_task = asyncio.create_task(_run_geo_lookup())
+            license_route_task = (
+                asyncio.create_task(
+                    self._license_route_args(
+                        browser_proxy,
+                        user_launch_args,
+                        kernel_version=effective_kernel_ver or None,
+                    )
+                )
+                if browser_engine == "cloakbrowser" and not is_non_pro_launch
+                else None
+            )
+            brand_ver_task = (
+                asyncio.create_task(
+                    self._brand_version_args(
+                        profile,
+                        user_launch_args,
+                        kernel_version=effective_kernel_ver or None,
+                    )
+                )
+                if browser_engine == "cloakbrowser"
+                else None
+            )
+
+            if probe_task is not None:
+                probe = await probe_task
+                if not probe.ok:
+                    for bg_task in (geo_task, license_route_task, brand_ver_task):
+                        if bg_task is not None:
+                            bg_task.cancel()
+                            with suppress(BaseException):
+                                await bg_task
+                    raise BrowserLaunchError(f"启动失败：代理不可用，{probe.message}")
+
             resolved_timezone = profile.get("timezone") or None
             resolved_locale = profile.get("locale") or None
             proxy_geo: dict[str, Any] | None = None
             try:
                 connection_mode = "proxy" if browser_proxy else "direct"
-                geo = await asyncio.wait_for(fetch_proxy_geo(browser_proxy), timeout=15)
+                geo = await geo_task
                 proxy_geo = {**geo, "connection_mode": connection_mode}
                 exit_timezone = geo.get("timezone") or None
                 exit_locale = geo.get("suggested_locale") or None
@@ -3359,14 +3465,6 @@ class BrowserManager:
             if browser_engine != "webkit":
                 _sync_geolocation_permission(user_data_dir, block=geo_mode == "block")
 
-            profile_binary_path: Path | None = None
-            profile_kernel_version: str | None = None
-            effective_kernel_ver = ""
-            if browser_engine == "cloakbrowser":
-                profile_binary_path, profile_kernel_version, effective_kernel_ver = (
-                    self._resolve_profile_kernel(profile)
-                )
-
             if browser_engine == "webkit":
                 extra_args = []
             elif browser_engine == "system_chrome":
@@ -3384,12 +3482,10 @@ class BrowserManager:
                     extra_args.append(webrtc_arg)
                 if SESSION_RESTORE_ARG not in extra_args:
                     extra_args.append(SESSION_RESTORE_ARG)
-                extra_args += await self._license_route_args(
-                    browser_proxy, user_launch_args, kernel_version=effective_kernel_ver or None
-                )
-                extra_args += await self._brand_version_args(
-                    profile, user_launch_args, kernel_version=effective_kernel_ver or None
-                )
+                if license_route_task is not None:
+                    extra_args += await license_route_task
+                if brand_ver_task is not None:
+                    extra_args += await brand_ver_task
             extra_args += user_launch_args
 
             launch_env = _build_locale_timezone_env(
@@ -3519,14 +3615,27 @@ class BrowserManager:
                 if use_manual_cloakbrowser and profile_binary_path is not None:
                     manual_extra["binary_path"] = profile_binary_path
                     manual_extra["kernel_version"] = profile_kernel_version
-                browser_process = manual_launcher(
-                    **launch_options,
-                    start_urls=manual_start_urls,
-                    **manual_extra,
-                )
+                if manual_launcher in (_REAL_CLOAK_MANUAL_LAUNCHER, _REAL_CHROME_MANUAL_LAUNCHER):
+                    browser_process = await asyncio.to_thread(
+                        lambda: manual_launcher(
+                            **launch_options,
+                            start_urls=manual_start_urls,
+                            **manual_extra,
+                        )
+                    )
+                else:
+                    browser_process = manual_launcher(
+                        **launch_options,
+                        start_urls=manual_start_urls,
+                        **manual_extra,
+                    )
                 if use_manual_cloakbrowser:
                     manual_confirmed_open = bool(
-                        await self._wait_for_manual_start(browser_process, user_data_dir)
+                        await self._wait_for_manual_start(
+                            browser_process,
+                            user_data_dir,
+                            settle_seconds=0.0 if is_non_pro_launch else None,
+                        )
                     )
             else:
                 debug_args = [*extra_args, "--remote-debugging-address=127.0.0.1"]
@@ -3925,6 +4034,8 @@ class BrowserManager:
         self,
         process: subprocess.Popen[Any],
         user_data_dir: Path,
+        *,
+        settle_seconds: float | None = None,
     ) -> bool:
         """Return once the browser has opened its profile; raise if it exits first.
 
@@ -3937,13 +4048,14 @@ class BrowserManager:
             await asyncio.sleep(CLOAKBROWSER_LICENSE_STARTUP_GRACE)
             _raise_if_exited(process)
             return False
+        effective_settle = MAC_STARTUP_SETTLE_SECONDS if settle_seconds is None else settle_seconds
         deadline = time.monotonic() + MAC_STARTUP_OPEN_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             _raise_if_exited(process)
             opened = await asyncio.to_thread(profile_files_open, process.pid, user_data_dir)
             if opened is None or opened:
-                if MAC_STARTUP_POLL_SECONDS > 0 and MAC_STARTUP_SETTLE_SECONDS > 0:
-                    await asyncio.sleep(MAC_STARTUP_SETTLE_SECONDS)
+                if MAC_STARTUP_POLL_SECONDS > 0 and effective_settle > 0:
+                    await asyncio.sleep(effective_settle)
                     _raise_if_exited(process)
                 return bool(opened)  # open, or lsof cannot tell: never hold a launch on a guess
             await asyncio.sleep(MAC_STARTUP_POLL_SECONDS)

@@ -39,11 +39,17 @@ CONFIGURATION_PROFILE_FIELDS = (
 )
 
 
+_WAL_INITIALIZED_PATHS: set[str] = set()
+
+
 @contextmanager
 def get_db():
-    conn = sqlite3.connect(str(DB_PATH))
+    db_file = str(DB_PATH)
+    conn = sqlite3.connect(db_file)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    if db_file not in _WAL_INITIALIZED_PATHS:
+        conn.execute("PRAGMA journal_mode=WAL")
+        _WAL_INITIALIZED_PATHS.add(db_file)
     conn.execute("PRAGMA foreign_keys=ON")
     try:
         yield conn
@@ -472,6 +478,15 @@ def get_setting(key: str) -> str | None:
         return row["value"] if row else None
 
 
+def get_settings_by_prefix(prefix: str) -> dict[str, str]:
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT key, value FROM settings WHERE key LIKE ?",
+            (f"{prefix}%",),
+        ).fetchall()
+        return {str(row["key"]): str(row["value"]) for row in rows if row["value"] is not None}
+
+
 def set_setting(key: str, value: str) -> None:
     now = _now()
     with get_db() as conn:
@@ -829,7 +844,12 @@ def get_profile(profile_id: str) -> dict[str, Any] | None:
         return profile
 
 
-def _hydrate_profile(row: sqlite3.Row) -> dict[str, Any]:
+def _hydrate_profile_dict(
+    row: sqlite3.Row,
+    *,
+    tags: list[dict[str, Any]],
+    relay_name: str | None,
+) -> dict[str, Any]:
     profile = dict(row)
     profile["startup_urls"] = _load_json_list(profile.get("startup_urls"))
     profile["launch_args"] = _load_json_list(profile.get("launch_args"))
@@ -838,15 +858,71 @@ def _hydrate_profile(row: sqlite3.Row) -> dict[str, Any]:
     profile["warmup_targets"] = _load_json_list(profile.get("warmup_targets"))
     profile["proxy"] = decrypt_value(profile.get("proxy"))
     profile["cookies_json"] = decrypt_value(profile.get("cookies_json"))
+    profile["relay_name"] = relay_name
+    profile["tags"] = tags
+    return profile
+
+
+def _hydrate_profile(row: sqlite3.Row) -> dict[str, Any]:
     with get_db() as conn:
         tags = conn.execute(
             "SELECT tag, color FROM profile_tags WHERE profile_id = ?",
-            (profile["id"],),
+            (row["id"],),
         ).fetchall()
-        relay = conn.execute("SELECT name FROM relay_nodes WHERE id=?", (profile.get("relay_id"),)).fetchone() if profile.get("relay_id") else None
-    profile["relay_name"] = relay["name"] if relay else None
-    profile["tags"] = [dict(t) for t in tags]
-    return profile
+        relay = (
+            conn.execute("SELECT name FROM relay_nodes WHERE id=?", (row["relay_id"],)).fetchone()
+            if row["relay_id"]
+            else None
+        )
+    return _hydrate_profile_dict(
+        row,
+        tags=[dict(t) for t in tags],
+        relay_name=relay["name"] if relay else None,
+    )
+
+
+def _hydrate_profiles_batch(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[dict[str, Any]]:
+    if not rows:
+        return []
+    tags_by_pid: dict[str, list[dict[str, Any]]] = {}
+    for trow in conn.execute("SELECT profile_id, tag, color FROM profile_tags").fetchall():
+        tags_by_pid.setdefault(trow["profile_id"], []).append(
+            {"tag": trow["tag"], "color": trow["color"]}
+        )
+    relays_by_id: dict[str, str] = {}
+    if any(row["relay_id"] for row in rows):
+        for rrow in conn.execute("SELECT id, name FROM relay_nodes").fetchall():
+            relays_by_id[rrow["id"]] = rrow["name"]
+    return [
+        _hydrate_profile_dict(
+            row,
+            tags=tags_by_pid.get(row["id"], []),
+            relay_name=relays_by_id.get(row["relay_id"]) if row["relay_id"] else None,
+        )
+        for row in rows
+    ]
+
+
+def count_profiles() -> int:
+    with get_db() as conn:
+        row = conn.execute("SELECT COUNT(*) FROM profiles WHERE deleted_at IS NULL").fetchone()
+        return int(row[0]) if row else 0
+
+
+def list_profile_proxy_summaries() -> list[dict[str, Any]]:
+    """Lightweight read of active profile proxy endpoints and saved exit GeoIP."""
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT id, proxy, proxy_geo_json FROM profiles WHERE deleted_at IS NULL"
+        ).fetchall()
+    return [
+        {
+            "id": row["id"],
+            "proxy": decrypt_value(row["proxy"]),
+            "proxy_geo": _load_json_dict(row["proxy_geo_json"]),
+        }
+        for row in rows
+    ]
 
 
 def list_profiles() -> list[dict[str, Any]]:
@@ -854,7 +930,7 @@ def list_profiles() -> list[dict[str, Any]]:
         rows = conn.execute(
             "SELECT * FROM profiles WHERE deleted_at IS NULL ORDER BY created_at DESC"
         ).fetchall()
-    return [_hydrate_profile(row) for row in rows]
+        return _hydrate_profiles_batch(conn, rows)
 
 
 def list_deleted_profiles() -> list[dict[str, Any]]:
@@ -862,7 +938,7 @@ def list_deleted_profiles() -> list[dict[str, Any]]:
         rows = conn.execute(
             "SELECT * FROM profiles WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC"
         ).fetchall()
-    return [_hydrate_profile(row) for row in rows]
+        return _hydrate_profiles_batch(conn, rows)
 
 
 def update_profile(profile_id: str, **fields: Any) -> dict[str, Any] | None:
