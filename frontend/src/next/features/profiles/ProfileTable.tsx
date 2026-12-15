@@ -21,6 +21,7 @@ import {
   proxyHost,
   proxyType,
   screenText,
+  seatFreeInfo,
   timezoneText,
 } from "./format";
 import { NoteField } from "./NoteField";
@@ -194,6 +195,7 @@ export function ProfileTable({
           const nurseryBadge = nurseryBadges?.get(profile.id);
           const isLastOpened = Boolean(lastOpenedId && profile.id === lastOpenedId);
           const isLastEdited = Boolean(lastEditedId && profile.id === lastEditedId);
+          const seatFree = seatFreeInfo(profile);
           const recentKind = isLastOpened && isLastEdited ? "both" : isLastOpened ? "opened" : isLastEdited ? "edited" : undefined;
           const recentFrameClass =
             !isSelected && recentKind === "both"
@@ -209,6 +211,7 @@ export function ProfileTable({
               data-row
               data-profile-id={profile.id}
               data-recent={recentKind}
+              data-seat-free={seatFree.free ? "true" : undefined}
               tabIndex={0}
               aria-label={profile.name}
               selected={isSelected}
@@ -227,6 +230,13 @@ export function ProfileTable({
               <TD className="py-2">
                 <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                   <NameField profile={profile} />
+                  {seatFree.free && (
+                    <span className="shrink-0" title={seatFree.reason}>
+                      <Badge tone="accent" className="h-4 rounded-full px-1.5 text-[11px] font-semibold">
+                        不占名额
+                      </Badge>
+                    </span>
+                  )}
                   {isLastOpened && (
                     <span className="shrink-0" title={`最近一次打开时间：${formatDateTime(profile.last_opened_at)}`}>
                       <Badge tone="success" className="h-4 rounded-full px-1.5 text-[11px] font-semibold">

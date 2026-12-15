@@ -10,7 +10,7 @@ import { useNavigate } from "react-router";
 import { log } from "../../shared/log/logger";
 import { useToast } from "../../ui";
 import { profileKeys, profilesApi, useInvalidateProfiles } from "./api";
-import { isOpenSourceCloakKernel, isRunning } from "./format";
+import { isRunning, seatFreeInfo } from "./format";
 import { PreflightDialog, type PreflightEntry } from "./PreflightDialog";
 import type { LaunchMode, Profile } from "./types";
 
@@ -51,8 +51,7 @@ export function LaunchProvider({ children }: { children: ReactNode }) {
         (profile) =>
           isRunning(profile) &&
           !excludeIds.has(profile.id) &&
-          profile.browser_engine === "cloakbrowser" &&
-          !isOpenSourceCloakKernel(profile.kernel_version),
+          !seatFreeInfo(profile).free,
       );
     },
     [queryClient],
@@ -182,7 +181,7 @@ export function LaunchProvider({ children }: { children: ReactNode }) {
     ? pending.entries.some(
         (entry) =>
           (entry.result.browser_engine === "cloakbrowser" || entry.profile.browser_engine === "cloakbrowser") &&
-          !isOpenSourceCloakKernel(entry.profile.kernel_version),
+          !seatFreeInfo(entry.profile).free,
       )
       ? getRunningCloakOthers(new Set(pending.entries.map((entry) => entry.profile.id)))
       : []

@@ -1248,4 +1248,31 @@ describe("homepage inline name, exit proxy & IP rotation dashboard", () => {
     expect(await screen.findByText("授权名额已释放")).toBeInTheDocument();
     expect(calls(fetchMock, "GET", /\/api\/license\/seat\?force=true$/)).toHaveLength(1);
   });
+
+  it("marks seat-free browsers (145 open-source CloakBrowser, Apple WebKit, System Chrome) with an unmistakable 不占名额 badge on the homepage", async () => {
+    profiles = [
+      makeProfile({ ...AMAZON, id: "pro-158", name: "主力 Pro 号", browser_engine: "cloakbrowser", kernel_version: "158.0.8127.36.1" }),
+      makeProfile({ ...ETSY, id: "oss-145", name: "开源多开 145 号", browser_engine: "cloakbrowser", kernel_version: "145.0.7632.109.2" }),
+      makeProfile({ id: "ios-wk", name: "苹果手机 WebKit 号", browser_engine: "webkit", platform: "ios" }),
+      makeProfile({ id: "sys-ch", name: "系统 Chrome 辅助号", browser_engine: "system_chrome" }),
+    ];
+
+    await renderList();
+
+    expect(within(row("主力 Pro 号")).queryByText("不占名额")).not.toBeInTheDocument();
+    expect(row("主力 Pro 号")).not.toHaveAttribute("data-seat-free");
+
+    for (const freeName of ["开源多开 145 号", "苹果手机 WebKit 号", "系统 Chrome 辅助号"]) {
+      const freeRow = row(freeName);
+      expect(freeRow).toHaveAttribute("data-seat-free", "true");
+      expect(within(freeRow).getByText("不占名额")).toBeInTheDocument();
+    }
+
+    // Searching "不占名额" filters straight down to the 3 seat-free browsers
+    fireEvent.change(screen.getByRole("textbox", { name: "搜索环境" }), { target: { value: "不占名额" } });
+    expect(screen.queryByRole("row", { name: "主力 Pro 号" })).not.toBeInTheDocument();
+    expect(screen.getByRole("row", { name: "开源多开 145 号" })).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: "苹果手机 WebKit 号" })).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: "系统 Chrome 辅助号" })).toBeInTheDocument();
+  });
 });

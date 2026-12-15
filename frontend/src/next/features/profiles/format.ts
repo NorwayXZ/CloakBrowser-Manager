@@ -104,6 +104,30 @@ export function isOpenSourceCloakKernel(version?: string | null): boolean {
   return Number.isFinite(major) && major > 0 && major < 150;
 }
 
+export function seatFreeInfo(
+  profile: Pick<Profile, "browser_engine" | "kernel_version" | "platform">,
+): { free: boolean; reason: string } {
+  if (profile.browser_engine === "webkit" || (profile.platform === "ios" && profile.browser_engine !== "cloakbrowser")) {
+    return {
+      free: true,
+      reason: "苹果原生 WebKit 内核：不占用 CloakBrowser 授权名额，可与其他窗口同时多开",
+    };
+  }
+  if (profile.browser_engine !== "cloakbrowser") {
+    return {
+      free: true,
+      reason: "系统 Chrome 原生引擎：不占用 CloakBrowser 授权名额，可与其他窗口同时多开",
+    };
+  }
+  if (isOpenSourceCloakKernel(profile.kernel_version)) {
+    return {
+      free: true,
+      reason: `CloakBrowser ${profile.kernel_version} 开源免授权内核：不占用免费版 1 窗授权名额，可无限同时多开`,
+    };
+  }
+  return { free: false, reason: "" };
+}
+
 export function engineLabel(profile: Pick<Profile, "browser_engine" | "kernel_version">): string {
   if (profile.browser_engine === "webkit") return "苹果 WebKit";
   if (profile.browser_engine === "cloakbrowser") {
@@ -154,6 +178,7 @@ export function lastState(profile: Profile): LastState {
 export function matchesSearch(profile: Profile, query: string): boolean {
   const q = query.trim().toLowerCase();
   if (!q) return true;
+  const seatFree = seatFreeInfo(profile).free;
   const haystack = [
     profile.name,
     profile.proxy ?? "",
@@ -162,6 +187,8 @@ export function matchesSearch(profile: Profile, query: string): boolean {
     profile.locale ?? "",
     profile.timezone ?? "",
     profile.account_platform ?? "",
+    profile.kernel_version ?? "",
+    seatFree ? "不占名额 免名额 可多开" : "",
     (profile.tags ?? []).map((tag) => tag.tag).join(" "),
   ]
     .join(" ")
