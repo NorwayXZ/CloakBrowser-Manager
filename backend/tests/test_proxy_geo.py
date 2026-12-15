@@ -195,3 +195,117 @@ async def test_lookup_through_a_proxy_that_never_forwards_gives_up(monkeypatch):
         server.close()
         await asyncio.wait_for(server.wait_closed(), 5)
     assert asyncio.get_running_loop().time() - started < 5
+
+
+def test_expanded_country_locale_and_timezone_defaults():
+    assert proxy_geo.suggested_locale("BO") == "es-BO"
+    assert proxy_geo.suggested_locale("CL") == "es-CL"
+    assert proxy_geo.suggested_locale("PL") == "pl-PL"
+    assert proxy_geo.suggested_locale("AE") == "ar-AE"
+    assert proxy_geo.suggested_locale("UA") == "uk-UA"
+    assert proxy_geo.COUNTRY_TIMEZONE_DEFAULTS["BO"] == "America/La_Paz"
+
+
+@pytest.mark.asyncio
+async def test_ipapi_http_200_error_payload_raises():
+    class FakeResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"error": True, "reason": "RateLimited"}
+
+    class FakeClient:
+        async def get(self, *_args, **_kwargs):
+            return FakeResponse()
+
+    with pytest.raises(proxy_geo.ProxyGeoError, match="RateLimited"):
+        await proxy_geo._fetch_ipapi(FakeClient())
+
+
+def test_choose_geo_result_backfills_org_when_maxmind_wins_tie():
+    online = {
+        "ip": "203.0.113.10",
+        "country": "United States",
+        "country_code": "US",
+        "city": "Dallas",
+        "timezone": "America/Chicago",
+        "org": "AS7922 Comcast Cable",
+        "latitude": 32.77,
+        "longitude": -96.79,
+        "suggested_locale": "en-US",
+        "source": "ipwho.is",
+    }
+    maxmind = {
+        "ip": "203.0.113.10",
+        "country": "United States",
+        "country_code": "US",
+        "city": "Los Angeles",
+        "timezone": "America/Los_Angeles",
+        "org": "",
+        "latitude": 34.05,
+        "longitude": -118.24,
+        "suggested_locale": "en-US",
+        "source": "MaxMind GeoLite2",
+    }
+    chosen = proxy_geo._choose_geo_result([online, maxmind])
+    assert chosen["timezone"] == "America/Los_Angeles"
+    assert chosen["org"] == "AS7922 Comcast Cable"
+
+
+@pytest.mark.asyncio
+async def test_fast_geo_prefers_ipv4_on_dual_stack_and_marks_single_sample(monkeypatch):
+    monkeypatch.setattr(proxy_geo, "_maxmind_lookup", lambda _ip: None)
+
+    async def fast_ipv6(_client):
+        await asyncio.sleep(0.01)
+        return {
+            "ip": "2001:db8::42",
+            "country": "United States",
+            "country_code": "US",
+            "city": "Seattle",
+            "timezone": "America/Los_Angeles",
+            "org": "DualStack ISP",
+            "latitude": 47.6,
+            "longitude": -122.3,
+            "suggested_locale": "en-US",
+            "source": "ipwho.is",
+        }
+
+    async def slightly_later_ipv4(_client):
+        await asyncio.sleep(0.08)
+        return {
+            "ip": "198.51.100.42",
+            "country": "United States",
+            "country_code": "US",
+            "city": "Seattle",
+            "timezone": "America/Los_Angeles",
+            "org": "DualStack ISP",
+            "latitude": 47.6,
+            "longitude": -122.3,
+            "suggested_locale": "en-US",
+            "source": "ipinfo.io",
+        }
+
+    async def failing_provider(_client):
+        await asyncio.sleep(0.02)
+        raise proxy_geo.ProxyGeoError("down")
+
+    monkeypatch.setattr(proxy_geo, "_fetch_ipwho", fast_ipv6)
+    monkeypatch.setattr(proxy_geo, "_fetch_ipinfo", slightly_later_ipv4)
+    for fn_name in ("_fetch_ip_api", "_fetch_ipwhois_app", "_fetch_ipapi"):
+        monkeypatch.setattr(proxy_geo, fn_name, failing_provider)
+    dual_res = await proxy_geo.fetch_proxy_geo(None, fast=True)
+    assert dual_res["ip"] == "198.51.100.42"
+    # 1 IPv6 + 1 IPv4 is still only 1 sample per IP family, so rotating_ip cache must stay protected!
+    assert dual_res["single_sample"] is True
+
+    monkeypatch.setattr(proxy_geo, "_fetch_ipwho", slightly_later_ipv4)
+    two_v4_res = await proxy_geo.fetch_proxy_geo(None, fast=True)
+    assert two_v4_res["ip"] == "198.51.100.42"
+    assert two_v4_res["single_sample"] is False
+
+    monkeypatch.setattr(proxy_geo, "_fetch_ipwho", failing_provider)
+    single_res = await proxy_geo.fetch_proxy_geo(None, fast=True)
+    assert single_res["ip"] == "198.51.100.42"
+    assert single_res["single_sample"] is True

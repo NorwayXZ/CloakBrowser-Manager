@@ -232,6 +232,16 @@ async def test_live_webkit_ios_passes_full_self_check_and_jsc_stealth(tmp_path: 
                     w.onmessage = e => { w.terminate(); resolve(e.data); };
                     w.onerror = e => reject(e.message);
                   });
+                  const untypedBlob = new Blob(['postMessage(navigator.platform)']);
+                  const blobWorkerPf = await new Promise((resolve, reject) => {
+                    const u = URL.createObjectURL(untypedBlob);
+                    const w = new Worker(u);
+                    w.onmessage = e => { w.terminate(); URL.revokeObjectURL(u); resolve(e.data); };
+                    w.onerror = e => reject(e.message);
+                  });
+                  const jsBlob = new Blob(['navigator.platform'], { type: 'text/javascript' });
+                  const jsBlobText = await jsBlob.text();
+                  const jsBlobSize = jsBlob.size;
                   let devtoolsGetterFired = false;
                   const trap = {};
                   Object.defineProperty(trap, 'id', { get() { devtoolsGetterFired = true; return 'x'; } });
@@ -260,6 +270,13 @@ async def test_live_webkit_ios_passes_full_self_check_and_jsc_stealth(tmp_path: 
                     audioMatches,
                     syncIframe,
                     worker,
+                    blobWorkerPf,
+                    jsBlobText,
+                    jsBlobSize,
+                    outerW: window.outerWidth,
+                    outerH: window.outerHeight,
+                    screenX: window.screenX,
+                    screenY: window.screenY,
                   };
                 }"""
             )
@@ -291,6 +308,11 @@ async def test_live_webkit_ios_passes_full_self_check_and_jsc_stealth(tmp_path: 
                 "hc": 6,
                 "fnStr": "function platform() {\n    [native code]\n}",
             }
+            assert probe["blobWorkerPf"] == "iPhone"
+            assert probe["jsBlobText"] == "navigator.platform"
+            assert probe["jsBlobSize"] == len("navigator.platform")
+            assert (probe["outerW"], probe["outerH"]) == (393, 852)
+            assert (probe["screenX"], probe["screenY"]) == (0, 0)
 
             report1 = await mgr.fingerprint_report(p1)
             assert report1["analysis"]["status"] == "pass"

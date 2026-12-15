@@ -741,12 +741,16 @@ async def create_profile(req: ProfileCreate):
     _normalize_profile_cookies(data)
     if "fingerprint_options" not in req.model_fields_set:
         # New-profile default preset (2026-10-21): noise off + 50 GB storage
-        # quota. Only when the caller did not send fingerprint_options at
-        # all — explicit choices (including {}) are honoured as-is, and
-        # existing profiles are never rewritten.
+        # quota for desktop Chromium profiles; iOS WebKit profiles keep noise
+        # unset (auto) so per-seed subtle micro-noise isolates multiple iPhones.
+        preset = (
+            {k: v for k, v in RECOMMENDED_NEW_PROFILE_OPTIONS.items() if k != "noise"}
+            if data.get("platform") == "ios" or data.get("browser_engine") == "webkit"
+            else RECOMMENDED_NEW_PROFILE_OPTIONS
+        )
         data["fingerprint_options"] = {
             **data.get("fingerprint_options", {}),
-            **RECOMMENDED_NEW_PROFILE_OPTIONS,
+            **preset,
         }
     tags = data.pop("tags", None)
     if tags:

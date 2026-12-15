@@ -86,9 +86,12 @@ LANGUAGE_WATCH_INTERVAL_SECONDS = 2.0
 LANGUAGE_WATCH_STABLE_READS = 2
 MAC_WINDOW_CLOSED_CHECKS = 2
 SYSTEM_CHROME_BASE_ARGS = [
-    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--webrtc-ip-handling-policy=disable_non_proxied_udp",
     SESSION_RESTORE_ARG,
 ]
+# Disconnect macOS CoreLocationProvider in manual/no-CDP mode while keeping
+# navigator.permissions.query({name:'geolocation'}) at authentic "prompt".
+SAFE_NO_CORELOCATION_FEATURE = "LocationProviderManager:LocationProviderManagerMode/NetworkOnly"
 BLANK_PAGE_URLS = {
     "",
     "about:blank",
@@ -928,6 +931,19 @@ def _sync_cookie_import_extension(
     return extension_dir
 
 
+def _append_enable_feature(args: list[str], feature_spec: str) -> None:
+    """Append a Chromium ``--enable-features`` entry, merging if the flag already exists."""
+    feature_name = feature_spec.split(":", 1)[0]
+    for index, arg in enumerate(args):
+        if arg.startswith("--enable-features="):
+            existing = [item for item in arg.split("=", 1)[1].split(",") if item]
+            if not any(item.split(":", 1)[0] == feature_name for item in existing):
+                existing.append(feature_spec)
+                args[index] = f"--enable-features={','.join(existing)}"
+            return
+    args.append(f"--enable-features={feature_spec}")
+
+
 def _append_unpacked_extension_arg(args: list[str], extension_dir: Path) -> None:
     extension = os.fspath(extension_dir)
     for index, arg in enumerate(args):
@@ -1219,11 +1235,20 @@ def _build_system_chrome_command_args(
     return chrome_args
 
 
-def _chrome_popen_kwargs(env: dict[str, str] | None = None) -> dict[str, Any]:
+def _chrome_popen_kwargs(
+    env: dict[str, str] | None = None,
+    *,
+    disable_google_api_keys: bool = False,
+) -> dict[str, Any]:
+    resolved_env = dict(env) if env is not None else os.environ.copy()
+    if disable_google_api_keys:
+        resolved_env.setdefault("GOOGLE_API_KEY", "no")
+        resolved_env.setdefault("GOOGLE_DEFAULT_CLIENT_ID", "no")
+        resolved_env.setdefault("GOOGLE_DEFAULT_CLIENT_SECRET", "no")
     popen_kwargs: dict[str, Any] = {
         "stdout": subprocess.DEVNULL,
         "stderr": subprocess.DEVNULL,
-        "env": env or os.environ.copy(),
+        "env": resolved_env,
     }
     if os.name == "nt":
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -1340,7 +1365,10 @@ def _launch_system_chrome_manual_process(
         chrome_args.append(url)
     process = subprocess.Popen(
         [os.fspath(chrome_path), *chrome_args],
-        **_chrome_popen_kwargs(env),
+        **_chrome_popen_kwargs(
+            env,
+            disable_google_api_keys=any(SAFE_NO_CORELOCATION_FEATURE in arg for arg in chrome_args),
+        ),
     )
     _sync_macos_window_after_launch(process, viewport, background=True)
     return process
@@ -1430,7 +1458,11 @@ def _launch_cloakbrowser_manual_process(
     # The Playwright wrapper injects the Pro license key before launching the
     # binary. Manual native launches bypass Playwright, so they must do the
     # same explicitly; otherwise the binary can exit with a license denial.
-    base_env = env or os.environ.copy()
+    base_env = dict(env) if env is not None else os.environ.copy()
+    if any(SAFE_NO_CORELOCATION_FEATURE in arg for arg in chrome_args):
+        base_env.setdefault("GOOGLE_API_KEY", "no")
+        base_env.setdefault("GOOGLE_DEFAULT_CLIENT_ID", "no")
+        base_env.setdefault("GOOGLE_DEFAULT_CLIENT_SECRET", "no")
     if is_non_pro_binary:
         launch_env: dict[str, str] | None = base_env
     else:
@@ -1891,7 +1923,7 @@ def _build_worker_fingerprint_patch(payload: dict[str, Any]) -> str:
                 defineGetter(navProto, 'languages', function languagesGetter() {
                     return languages.slice();
                 });
-                if (!Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgentData') && typeof isSecureContext === 'boolean' && isSecureContext) {
+                if (navProto && typeof isSecureContext === 'boolean' && isSecureContext && (Boolean(profilePlatform) || !Object.getOwnPropertyDescriptor(navProto, 'userAgentData'))) {
                     defineGetter(navProto, 'userAgentData', function userAgentData() {
                         return buildUserAgentData();
                     });
@@ -2095,17 +2127,34 @@ def _build_fingerprint_init_script(
         "platform": platform,
     }
     worker_patch = _build_worker_fingerprint_patch(payload)
+    secret = hashlib.sha256(f"{locale}:{timezone}:{platform}:{time.monotonic_ns()}".encode("utf-8")).hexdigest()[:32]
     return f"""
         (() => {{
             const cfg = {json.dumps(payload)};
+            const SECRET = {json.dumps(secret)};
             const workerPatch = {json.dumps(worker_patch)};
             const locale = cfg.locale;
             const languages = cfg.languages || [];
             const timezone = cfg.timezone;
             const profilePlatform = cfg.platform;
+            const root = typeof window !== 'undefined' ? window : globalThis;
             const OriginalDateTimeFormat = Intl.DateTimeFormat;
             const nativeToString = Function.prototype.toString;
-            const nativeSources = new WeakMap();
+            let nativeSources = null;
+            if (typeof window !== 'undefined') {{
+                for (const host of [window.top, window.parent]) {{
+                    try {{
+                        if (host && host !== window) {{
+                            const shared = host.Function.prototype.toString.call(nativeToString, SECRET);
+                            if (shared && typeof shared.get === 'function' && typeof shared.set === 'function') {{
+                                nativeSources = shared;
+                                break;
+                            }}
+                        }}
+                    }} catch (_) {{}}
+                }}
+            }}
+            if (!nativeSources) nativeSources = new WeakMap();
 
             const markNative = (fn, name) => {{
                 try {{
@@ -2115,6 +2164,7 @@ def _build_fingerprint_init_script(
             }};
 
             const patchedFunctionToString = function toString() {{
+                if (arguments.length === 1 && arguments[0] === SECRET) return nativeSources;
                 if (nativeSources.has(this)) return nativeSources.get(this);
                 return nativeToString.call(this);
             }};
@@ -2228,43 +2278,84 @@ def _build_fingerprint_init_script(
             }};
 
             const installWorkerPatch = () => {{
-                if (typeof Blob !== 'function' || !workerPatch) return;
+                if (!workerPatch || typeof Blob !== 'function' || typeof URL !== 'function') return;
                 const OriginalBlob = Blob;
+                const origCreateObjectURL = URL.createObjectURL;
+                const origRevokeObjectURL = URL.revokeObjectURL;
+                const blobRegistry = new Map();
 
-                const shouldPatchBlob = (blobParts, options) => {{
-                    try {{
-                        const type = String((options && options.type) || '').toLowerCase();
-                        if (!/(javascript|ecmascript)/.test(type)) return false;
-                        if (!Array.isArray(blobParts)) return true;
-                        const joined = blobParts
-                            .filter((part) => typeof part === 'string')
-                            .join('\\n')
-                            .slice(0, 2000);
-                        if (!joined) return true;
-                        return /postMessage|onmessage|addEventListener\\s*\\(\\s*['"]message|importScripts|navigator|Intl|OffscreenCanvas/.test(joined);
-                    }} catch (_) {{
-                        return false;
-                    }}
-                }};
-
-                const PatchedBlob = function Blob(blobParts, options) {{
-                    const nextParts = shouldPatchBlob(blobParts, options)
-                        ? [`${{workerPatch}}\\n`, ...(Array.isArray(blobParts) ? blobParts : [blobParts])]
-                        : blobParts;
-                    return new OriginalBlob(nextParts, options);
-                }};
-
-                try {{
-                    Object.setPrototypeOf(PatchedBlob, OriginalBlob);
-                    PatchedBlob.prototype = OriginalBlob.prototype;
-                    Object.defineProperty(PatchedBlob, 'name', {{ value: 'Blob' }});
-                    Object.defineProperty(PatchedBlob, 'length', {{ value: OriginalBlob.length }});
-                    Object.defineProperty(window, 'Blob', {{
-                        value: markNative(PatchedBlob, 'Blob'),
-                        configurable: true,
-                        writable: true,
+                if (typeof origCreateObjectURL === 'function') {{
+                    const patchedCreate = markNative(function createObjectURL(obj) {{
+                        const url = origCreateObjectURL.apply(this, arguments);
+                        try {{
+                            if (obj instanceof OriginalBlob && typeof url === 'string') {{
+                                blobRegistry.set(url, obj);
+                            }}
+                        }} catch (_) {{}}
+                        return url;
+                    }}, 'createObjectURL');
+                    Object.defineProperty(URL, 'createObjectURL', {{
+                        value: patchedCreate, configurable: true, writable: true,
                     }});
-                }} catch (_) {{}}
+                }}
+                if (typeof origRevokeObjectURL === 'function') {{
+                    const patchedRevoke = markNative(function revokeObjectURL(url) {{
+                        try {{ blobRegistry.delete(String(url)); }} catch (_) {{}}
+                        return origRevokeObjectURL.apply(this, arguments);
+                    }}, 'revokeObjectURL');
+                    Object.defineProperty(URL, 'revokeObjectURL', {{
+                        value: patchedRevoke, configurable: true, writable: true,
+                    }});
+                }}
+
+                const rewriteWorkerUrl = (rawUrl) => {{
+                    const url = String(rawUrl);
+                    if (url.startsWith('blob:') && blobRegistry.has(url)) {{
+                        const origBlob = blobRegistry.get(url);
+                        const wrapped = new OriginalBlob([`${{workerPatch}}\\n`, origBlob], {{
+                            type: origBlob.type || 'text/javascript',
+                        }});
+                        const tempUrl = origCreateObjectURL.call(URL, wrapped);
+                        setTimeout(() => {{ try {{ origRevokeObjectURL.call(URL, tempUrl); }} catch (_) {{}} }}, 5000);
+                        return tempUrl;
+                    }}
+                    const head = /^data:(?:text|application)\\/(?:x-)?(?:javascript|ecmascript)([^,]*),/i.exec(url);
+                    if (head) {{
+                        const rest = url.slice(head[0].length);
+                        return /;base64/i.test(head[1])
+                            ? head[0] + btoa(workerPatch + '\\n' + atob(decodeURIComponent(rest)))
+                            : head[0] + encodeURIComponent(workerPatch + '\\n') + rest;
+                    }}
+                    return null;
+                }};
+
+                for (const ctorName of ['Worker', 'SharedWorker']) {{
+                    const OriginalCtor = root[ctorName];
+                    if (typeof OriginalCtor !== 'function') continue;
+                    const WrappedCtor = function(scriptURL) {{
+                        if (!new.target) return OriginalCtor.apply(this, arguments);
+                        const args = Array.prototype.slice.call(arguments);
+                        try {{
+                            const rewritten = rewriteWorkerUrl(args[0]);
+                            if (rewritten) args[0] = rewritten;
+                        }} catch (_) {{}}
+                        return Reflect.construct(OriginalCtor, args, new.target === WrappedCtor ? OriginalCtor : new.target);
+                    }};
+                    try {{
+                        Object.setPrototypeOf(WrappedCtor, OriginalCtor);
+                        WrappedCtor.prototype = OriginalCtor.prototype;
+                        Object.defineProperty(WrappedCtor, 'name', {{ value: ctorName }});
+                        Object.defineProperty(WrappedCtor, 'length', {{ value: OriginalCtor.length }});
+                        Object.defineProperty(root, ctorName, {{
+                            value: markNative(WrappedCtor, ctorName),
+                            configurable: true,
+                            writable: true,
+                        }});
+                        Object.defineProperty(OriginalCtor.prototype, 'constructor', {{
+                            value: WrappedCtor, configurable: true, writable: true,
+                        }});
+                    }} catch (_) {{}}
+                }}
             }};
 
             installWorkerPatch();
@@ -2276,7 +2367,7 @@ def _build_fingerprint_init_script(
                 defineGetter(Navigator.prototype, 'languages', function languagesGetter() {{
                     return languages.slice();
                 }});
-                if (!Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgentData') && typeof isSecureContext === 'boolean' && isSecureContext) {{
+                if (typeof isSecureContext === 'boolean' && isSecureContext && (Boolean(profilePlatform) || !Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgentData'))) {{
                     defineGetter(Navigator.prototype, 'userAgentData', function userAgentData() {{
                         return buildUserAgentData();
                     }});
@@ -2603,6 +2694,13 @@ async def _apply_cdp_locale_timezone_overrides(
         return
 
     cdp_locale = _locale_to_posix(locale).split(".", 1)[0] if locale else None
+    # Emulation overrides stay active only while the CDP session that set them
+    # remains attached; keep live sessions on the context until pages close.
+    sessions: list[Any] = []
+    try:
+        context._cdp_locale_timezone_sessions = sessions
+    except Exception:
+        pass
 
     async def patch_page(page: Any) -> None:
         session = None
@@ -2612,9 +2710,13 @@ async def _apply_cdp_locale_timezone_overrides(
                 await session.send("Emulation.setTimezoneOverride", {"timezoneId": timezone})
             if cdp_locale:
                 await session.send("Emulation.setLocaleOverride", {"locale": cdp_locale})
+            sessions.append(session)
+            try:
+                page.on("close", lambda *_: sessions.remove(session) if session in sessions else None)
+            except Exception:
+                pass
         except Exception as exc:
             logger.debug("CDP locale/timezone override skipped for %s: %s", profile_id, exc)
-        finally:
             if session is not None:
                 with suppress(Exception):
                     await session.detach()
@@ -3395,6 +3497,26 @@ class BrowserManager:
             try:
                 connection_mode = "proxy" if browser_proxy else "direct"
                 geo = await geo_task
+                cached_geo = profile.get("proxy_geo")
+                if (
+                    geo.get("single_sample")
+                    and not geo.get("rotating_ip")
+                    and isinstance(cached_geo, dict)
+                    and cached_geo.get("rotating_ip")
+                    and (
+                        (browser_proxy and cached_geo.get("connection_mode") != "direct")
+                        or (not browser_proxy and cached_geo.get("connection_mode") == "direct")
+                    )
+                ):
+                    merged_ips = sorted(
+                        {
+                            *(str(ip) for ip in (cached_geo.get("exit_ips") or []) if ip),
+                            *(str(ip) for ip in (geo.get("exit_ips") or []) if ip),
+                            *([str(geo["ip"])] if geo.get("ip") else []),
+                        }
+                    )
+                    geo = {**geo, "rotating_ip": True, "exit_ips": merged_ips}
+                geo.pop("single_sample", None)
                 proxy_geo = {**geo, "connection_mode": connection_mode}
                 exit_timezone = geo.get("timezone") or None
                 exit_locale = geo.get("suggested_locale") or None
@@ -3441,6 +3563,15 @@ class BrowserManager:
                         if exit_locale and (profile.get("geoip") or not resolved_locale):
                             resolved_locale = exit_locale
 
+            if (
+                profile.get("geoip")
+                and proxy_geo is None
+                and (browser_proxy or not resolved_timezone or not resolved_locale)
+            ):
+                raise BrowserLaunchError(
+                    "启动失败：无法查询当前出口 IP 与所属地区，已自动拦停开窗以防暴露本机中国时区和真实环境；请检查代理网络后重试"
+                )
+
             fixed_language = parse_fingerprint_options(profile).language
             if fixed_language:
                 resolved_locale = fixed_language
@@ -3461,7 +3592,7 @@ class BrowserManager:
                     proxy_geo,
                     can_override=(requested_launch_mode == "debug" or browser_engine == "webkit"),
                 )
-                if browser_engine in {"cloakbrowser", "webkit"}
+                if browser_engine in {"cloakbrowser", "webkit", "system_chrome"}
                 else ("real", None)
             )
             if browser_engine != "webkit":
@@ -3489,6 +3620,11 @@ class BrowserManager:
                 if brand_ver_task is not None:
                     extra_args += await brand_ver_task
             extra_args += user_launch_args
+            if browser_engine in {"cloakbrowser", "system_chrome"} and geo_mode == "ask":
+                # Keep permission state at authentic "prompt", while disconnecting
+                # macOS CoreLocationProvider so an accidental click on "Allow"
+                # returns POSITION_UNAVAILABLE instead of real Wi-Fi street GPS.
+                _append_enable_feature(extra_args, SAFE_NO_CORELOCATION_FEATURE)
 
             launch_env = _build_locale_timezone_env(
                 locale=resolved_locale,
@@ -3505,7 +3641,7 @@ class BrowserManager:
                 "locale": resolved_locale,
                 "humanize": bool(profile.get("humanize", False)),
                 "human_preset": profile.get("human_preset", "default"),
-                "geoip": bool(profile.get("geoip", False)),
+                "geoip": False,
                 "color_scheme": profile.get("color_scheme") or None,
                 "user_agent": profile.get("user_agent") or None,
             }

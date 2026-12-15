@@ -25,7 +25,7 @@ from typing import Any
 
 from . import device_templates, llm_client, warmup
 from .fingerprint_options import RECOMMENDED_NEW_PROFILE_OPTIONS
-from .proxy_geo import COUNTRY_LOCALE_DEFAULTS, suggested_locale, suggested_timezone
+from .proxy_geo import suggested_locale, suggested_timezone
 
 logger = logging.getLogger(__name__)
 
@@ -45,8 +45,8 @@ class SentenceValidationError(Exception):
 
 
 # ── Country tables ──────────────────────────────────────────────────────────
-# Country set = proxy_geo.COUNTRY_LOCALE_DEFAULTS (26). Chinese names drive
-# rule parsing and generated profile names; keywords are literal substrings
+# Curated 26-country whitelist for one-sentence profile creation. Chinese names
+# drive rule parsing and generated profile names; keywords are literal substrings
 # (matched case-insensitively) for the no-LLM fallback parser.
 
 COUNTRY_NAMES_ZH: dict[str, str] = {
@@ -328,7 +328,7 @@ def validate_spec(data: Any) -> tuple[dict[str, Any] | None, list[str]]:
         return None, warnings
     country_raw = data.get("country")
     country = country_raw.strip().upper() if isinstance(country_raw, str) else ""
-    if country not in COUNTRY_LOCALE_DEFAULTS:
+    if country not in COUNTRY_NAMES_ZH:
         return None, warnings
 
     city: str | None = None
@@ -485,7 +485,7 @@ def build_parse_messages(sentence: str) -> list[dict[str, str]]:
     """Assemble the extraction prompt; the allowed lists are data blocks."""
     countries = [
         {"code": code, "name": COUNTRY_NAMES_ZH[code]}
-        for code in sorted(COUNTRY_LOCALE_DEFAULTS)
+        for code in sorted(COUNTRY_NAMES_ZH)
     ]
     cities = {
         code: list(cities) for code, cities in sorted(CITY_TABLE.items())
@@ -782,7 +782,7 @@ def options_payload() -> dict[str, Any]:
                 "locale": suggested_locale(code),
                 "timezone": suggested_timezone(code),
             }
-            for code in sorted(COUNTRY_LOCALE_DEFAULTS)
+            for code in sorted(COUNTRY_NAMES_ZH)
         ],
         "cities": {
             code: [

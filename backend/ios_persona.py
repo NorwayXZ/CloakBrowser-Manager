@@ -16,6 +16,7 @@ import base64
 import json
 import logging
 import re
+import secrets
 from contextlib import suppress
 from typing import Any
 
@@ -118,12 +119,26 @@ def persona_args(profile: dict[str, Any]) -> list[str]:
 # `'userAgentData' in navigator` is false exactly as it is in Safari.
 _INIT_TEMPLATE = r"""
 (() => {
+  const SECRET = __SECRET__;
   const workerPatch = __WORKER_PATCH__;
   const nativeToString = Function.prototype.toString;
-  const nativeSources = new WeakMap();
+  let nativeSources = null;
+  for (const host of [window.top, window.parent]) {
+    try {
+      if (host && host !== window) {
+        const res = host.Function.prototype.toString.call(nativeToString, SECRET);
+        if (res && typeof res.get === 'function' && typeof res.set === 'function') {
+          nativeSources = res;
+          break;
+        }
+      }
+    } catch (_) {}
+  }
+  if (!nativeSources) nativeSources = new WeakMap();
   const markNative = (fn, name) => { try { nativeSources.set(fn, `function ${name}() { [native code] }`); } catch (_) {} return fn; };
   // A method has no own `prototype` and cannot be constructed, like the native toString.
   const patched = markNative({ toString() {
+    if (arguments.length === 1 && arguments[0] === SECRET) return nativeSources;
     return nativeSources.has(this) ? nativeSources.get(this) : nativeToString.call(this);
   } }.toString, 'toString');
   try { Object.defineProperty(Function.prototype, 'toString', { value: patched, configurable: true, writable: true }); } catch (_) {}
@@ -168,19 +183,61 @@ _INIT_TEMPLATE = r"""
     });
   } catch (_) {}
 
-  // A worker from a data: URL has no request to rewrite either; put the patch in front of its code.
-  if (typeof Worker === 'function') {
+  for (const coordProp of ['screenX', 'screenY', 'screenLeft', 'screenTop']) {
+    try {
+      const owner = Object.getOwnPropertyDescriptor(window, coordProp) ? window : Window.prototype;
+      const desc = Object.getOwnPropertyDescriptor(owner, coordProp);
+      if (desc && desc.get) {
+        Object.defineProperty(owner, coordProp, {
+          get: getter(coordProp, 0, Window), enumerable: desc.enumerable, configurable: desc.configurable,
+        });
+      }
+    } catch (_) {}
+  }
+
+  // Workers from Blob URLs (with or without MIME type) and data: URLs receive the
+  // worker patch while window.Blob itself stays 100% native (zero blob.text() leak).
+  if (typeof Blob === 'function' && typeof URL === 'function' && typeof Worker === 'function') {
+    const OriginalBlob = Blob;
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    const blobRegistry = new Map();
+
+    if (typeof origCreateObjectURL === 'function') {
+      const patchedCreate = markNative({ createObjectURL(obj) {
+        const url = origCreateObjectURL.apply(this, arguments);
+        try { if (obj instanceof OriginalBlob && typeof url === 'string') blobRegistry.set(url, obj); } catch (_) {}
+        return url;
+      } }.createObjectURL, 'createObjectURL');
+      try { Object.defineProperty(URL, 'createObjectURL', { value: patchedCreate, configurable: true, writable: true }); } catch (_) {}
+    }
+    if (typeof origRevokeObjectURL === 'function') {
+      const patchedRevoke = markNative({ revokeObjectURL(url) {
+        try { blobRegistry.delete(String(url)); } catch (_) {}
+        return origRevokeObjectURL.apply(this, arguments);
+      } }.revokeObjectURL, 'revokeObjectURL');
+      try { Object.defineProperty(URL, 'revokeObjectURL', { value: patchedRevoke, configurable: true, writable: true }); } catch (_) {}
+    }
+
     const OriginalWorker = Worker;
     const WorkerProxy = new Proxy(OriginalWorker, {
       construct(target, args, newTarget) {
         try {
           const url = String(args[0]);
-          const head = /^data:(?:text|application)\/(?:x-)?(?:javascript|ecmascript)([^,]*),/i.exec(url);
-          if (head) {
-            const rest = url.slice(head[0].length);
-            args[0] = /;base64/i.test(head[1])
-              ? head[0] + btoa(workerPatch + atob(decodeURIComponent(rest)))
-              : head[0] + encodeURIComponent(workerPatch) + rest;
+          if (url.startsWith('blob:') && blobRegistry.has(url)) {
+            const origBlob = blobRegistry.get(url);
+            const wrapped = new OriginalBlob([workerPatch + '\n', origBlob], { type: origBlob.type || 'text/javascript' });
+            const tempUrl = origCreateObjectURL.call(URL, wrapped);
+            setTimeout(() => { try { origRevokeObjectURL.call(URL, tempUrl); } catch (_) {} }, 5000);
+            args[0] = tempUrl;
+          } else {
+            const head = /^data:(?:text|application)\/(?:x-)?(?:javascript|ecmascript)([^,]*),/i.exec(url);
+            if (head) {
+              const rest = url.slice(head[0].length);
+              args[0] = /;base64/i.test(head[1])
+                ? head[0] + btoa(workerPatch + '\n' + atob(decodeURIComponent(rest)))
+                : head[0] + encodeURIComponent(workerPatch + '\n') + rest;
+            }
           }
         } catch (_) {}
         return Reflect.construct(target, args, newTarget === WorkerProxy ? target : newTarget);
@@ -189,33 +246,6 @@ _INIT_TEMPLATE = r"""
     try {
       Object.defineProperty(window, 'Worker', { value: markNative(WorkerProxy, 'Worker'), configurable: true, writable: true });
       Object.defineProperty(OriginalWorker.prototype, 'constructor', { value: WorkerProxy, configurable: true, writable: true });
-    } catch (_) {}
-  }
-
-  // A worker made from a blob (what fingerprint probes use) starts with the same
-  // patch in front of its own code: nothing can run in between, so there is no race.
-  if (typeof Blob === 'function') {
-    const OriginalBlob = Blob;
-    const wantsPatch = (parts, options) => {
-      try {
-        const type = String((options && options.type) || '').toLowerCase();
-        if (!/(javascript|ecmascript)/.test(type)) return false;
-        if (!Array.isArray(parts)) return true;
-        const head = parts.filter((part) => typeof part === 'string').join('\n').slice(0, 2000);
-        return !head || /postMessage|onmessage|addEventListener\s*\(\s*['"]message|importScripts|navigator|Intl|OffscreenCanvas/.test(head);
-      } catch (_) { return false; }
-    };
-    const PatchedBlob = function Blob(parts, options) {
-      const next = wantsPatch(parts, options) ? [workerPatch + '\n', ...(Array.isArray(parts) ? parts : [parts])] : parts;
-      return new OriginalBlob(next, options);
-    };
-    try {
-      Object.setPrototypeOf(PatchedBlob, OriginalBlob);
-      PatchedBlob.prototype = OriginalBlob.prototype;
-      Object.defineProperty(PatchedBlob, 'name', { value: 'Blob' });
-      Object.defineProperty(PatchedBlob, 'length', { value: OriginalBlob.length });
-      Object.defineProperty(window, 'Blob', { value: markNative(PatchedBlob, 'Blob'), configurable: true, writable: true });
-      Object.defineProperty(OriginalBlob.prototype, 'constructor', { value: PatchedBlob, configurable: true, writable: true });
     } catch (_) {}
   }
 })();
@@ -265,7 +295,12 @@ def patch_worker_source(source: bytes) -> bytes:
 
 def init_script(profile: dict[str, Any]) -> str:
     """The page script for this profile's iPhone (its pixel ratio is the only part that varies)."""
-    return _INIT_TEMPLATE.replace("__WORKER_PATCH__", json.dumps(WORKER_PATCH.decode())).replace("__RATIO__", str(pixel_ratio(profile)))
+    return (
+        _INIT_TEMPLATE
+        .replace("__SECRET__", json.dumps(secrets.token_hex(16)))
+        .replace("__WORKER_PATCH__", json.dumps(WORKER_PATCH.decode()))
+        .replace("__RATIO__", str(pixel_ratio(profile)))
+    )
 
 
 async def install_worker_patch(context: Any, profile: dict[str, Any]) -> None:

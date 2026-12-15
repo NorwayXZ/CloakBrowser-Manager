@@ -2214,3 +2214,72 @@ async def test_cdp_vault_restore_requires_on_disk_history_or_kernel_migration_an
     assert added[0]["url"] == "https://accounts.google.com/"
     assert "domain" not in added[0]
     await manager.stop(pid)
+
+
+def test_worker_fingerprint_patch_runs_without_window_navigator_global():
+    script = _build_worker_fingerprint_patch({
+        "locale": "ja-JP",
+        "languages": ["ja-JP", "ja"],
+        "timezone": "Asia/Tokyo",
+        "platform": "windows",
+    })
+    node_code = f"""
+try {{ delete globalThis.Navigator; }} catch (_) {{ Object.defineProperty(globalThis, 'Navigator', {{ value: undefined, configurable: true }}); }}
+Object.defineProperty(globalThis, 'isSecureContext', {{ value: true, configurable: true }});
+class WorkerNavigator {{}}
+WorkerNavigator.prototype.userAgent = 'Mozilla/5.0 Chrome/145.0.0.0';
+WorkerNavigator.prototype.platform = 'MacIntel';
+Object.defineProperty(WorkerNavigator.prototype, 'userAgentData', {{ get() {{ return {{ platform: 'macOS' }}; }}, configurable: true }});
+Object.defineProperty(globalThis, 'WorkerNavigator', {{ value: WorkerNavigator, configurable: true }});
+Object.defineProperty(globalThis, 'navigator', {{ value: Object.create(WorkerNavigator.prototype), configurable: true }});
+eval({json.dumps(script)});
+console.log(JSON.stringify({{
+  language: globalThis.navigator.language,
+  languages: globalThis.navigator.languages,
+  uaPlatform: globalThis.navigator.userAgentData.platform,
+  fnStr: Function.prototype.toString.call(Object.getOwnPropertyDescriptor(WorkerNavigator.prototype, 'language').get),
+}}));
+"""
+    result = subprocess.run(["node", "-"], input=node_code, text=True, capture_output=True, check=True)
+    out = json.loads(result.stdout.strip())
+    assert out["language"] == "ja-JP"
+    assert out["languages"] == ["ja-JP", "ja"]
+    assert out["uaPlatform"] == "Windows"
+    assert "[native code]" in out["fnStr"]
+
+
+@pytest.mark.asyncio
+async def test_cdp_locale_timezone_override_keeps_session_alive_until_page_closes():
+    from backend.browser_manager import _apply_cdp_locale_timezone_overrides
+
+    close_handlers = []
+    page = MagicMock()
+    page.on = MagicMock(side_effect=lambda ev, fn: close_handlers.append((ev, fn)))
+    session = MagicMock()
+    session.send = AsyncMock()
+    session.detach = AsyncMock()
+    context = MagicMock()
+    context.pages = [page]
+    context.on = MagicMock()
+    context.new_cdp_session = AsyncMock(return_value=session)
+
+    await _apply_cdp_locale_timezone_overrides(context, profile_id="p1", locale="ja-JP", timezone="Asia/Tokyo")
+
+    session.send.assert_any_await("Emulation.setTimezoneOverride", {"timezoneId": "Asia/Tokyo"})
+    session.send.assert_any_await("Emulation.setLocaleOverride", {"locale": "ja_JP"})
+    session.detach.assert_not_awaited()
+    assert session in context._cdp_locale_timezone_sessions
+
+    assert close_handlers and close_handlers[0][0] == "close"
+    close_handlers[0][1](page)
+    assert session not in context._cdp_locale_timezone_sessions
+
+
+def test_create_ios_profile_does_not_force_desktop_noise_false(app_client):
+    res_ios = app_client.post("/api/profiles", json={"name": "iOS 1", "platform": "ios"})
+    assert res_ios.status_code == 201
+    assert res_ios.json()["fingerprint_options"].get("noise") is None
+
+    res_mac = app_client.post("/api/profiles", json={"name": "Mac 1", "platform": "macos"})
+    assert res_mac.status_code == 201
+    assert res_mac.json()["fingerprint_options"].get("noise") is False

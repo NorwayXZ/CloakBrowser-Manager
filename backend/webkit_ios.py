@@ -509,9 +509,17 @@ _PAGE_TEMPLATE = r"""
     patchGetter(Navigator.prototype, Navigator, 'pdfViewerEnabled', () => false);
   }
 
-  // Headed macOS window chrome adds titlebar height to outerHeight; clamp only when exceeding phone screen.
+  // Real iOS Safari always reports phone screen geometry for outerWidth/outerHeight
+  // (even when the macOS host window is zoomed down to 85%) and 0 for desktop screenX/screenY.
   if (typeof Window === 'function') {
-    for (const [prop, maxVal] of [['outerWidth', cfg.width], ['outerHeight', cfg.height]]) {
+    for (const [prop, fixedVal] of [
+      ['outerWidth', cfg.width],
+      ['outerHeight', cfg.height],
+      ['screenX', 0],
+      ['screenY', 0],
+      ['screenLeft', 0],
+      ['screenTop', 0],
+    ]) {
       try {
         const owner = Object.getOwnPropertyDescriptor(window, prop) ? window : Window.prototype;
         const desc = Object.getOwnPropertyDescriptor(owner, prop);
@@ -519,8 +527,8 @@ _PAGE_TEMPLATE = r"""
           const origGet = desc.get;
           const getter = mark(Object.getOwnPropertyDescriptor({
             get [prop]() {
-              const raw = origGet.call(this);
-              return typeof raw === 'number' && raw > maxVal ? maxVal : raw;
+              if (!(this instanceof Window)) return origGet.call(this);
+              return fixedVal;
             }
           }, prop).get, prop, `get ${prop}`);
           Object.defineProperty(owner, prop, {
@@ -702,61 +710,104 @@ _PAGE_TEMPLATE = r"""
     }
   }
 
-  // Workers from data: URLs and Blobs get the same JSC WorkerNavigator patch before their code runs.
-  if (typeof Worker === 'function') {
-    const OriginalWorker = Worker;
-    const WrappedWorker = function Worker(scriptURL) {
-      if (!new.target) return OriginalWorker.apply(this, arguments);
-      const args = Array.prototype.slice.call(arguments);
-      try {
-        const url = String(args[0]);
-        const head = /^data:(?:text|application)\/(?:x-)?(?:javascript|ecmascript)([^,]*),/i.exec(url);
-        if (head) {
-          const rest = url.slice(head[0].length);
-          args[0] = /;base64/i.test(head[1])
-            ? head[0] + btoa(workerPatch + atob(decodeURIComponent(rest)))
-            : head[0] + encodeURIComponent(workerPatch) + rest;
-        }
-      } catch (_) {}
-      return Reflect.construct(OriginalWorker, args, new.target === WrappedWorker ? OriginalWorker : new.target);
-    };
-    try {
-      Object.setPrototypeOf(WrappedWorker, OriginalWorker);
-      WrappedWorker.prototype = OriginalWorker.prototype;
-      Object.defineProperty(WrappedWorker, 'length', { value: OriginalWorker.length, configurable: true });
-      mark(WrappedWorker, 'Worker', 'Worker');
-      Object.defineProperty(window, 'Worker', { value: WrappedWorker, configurable: true, writable: true });
-      Object.defineProperty(OriginalWorker.prototype, 'constructor', { value: WrappedWorker, configurable: true, writable: true });
-    } catch (_) {}
-  }
-
-  if (typeof Blob === 'function') {
+  // Workers (network URLs, Blob URLs with or without MIME type, and data: URLs) receive the
+  // JSC WorkerNavigator patch while keeping window.Blob 100% native (zero blob.text() leak)
+  // and keeping all HTTP worker script fetches on WebKit's native CoreTLS network stack.
+  if (typeof Blob === 'function' && typeof URL === 'function' && typeof Worker === 'function') {
     const OriginalBlob = Blob;
-    const wantsPatch = (parts, options) => {
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    const blobRegistry = new Map();
+
+    if (typeof origCreateObjectURL === 'function') {
+      const wrappedCreate = mark({
+        createObjectURL(obj) {
+          const url = origCreateObjectURL.apply(this, arguments);
+          try {
+            if (obj instanceof OriginalBlob && typeof url === 'string') {
+              blobRegistry.set(url, obj);
+            }
+          } catch (_) {}
+          return url;
+        }
+      }.createObjectURL, 'createObjectURL', 'createObjectURL');
       try {
-        const type = String((options && options.type) || '').toLowerCase();
-        if (!/(javascript|ecmascript)/.test(type)) return false;
-        if (!Array.isArray(parts)) return true;
-        const head = parts.filter((part) => typeof part === 'string').join('\n').slice(0, 2000);
-        return !head || /postMessage|onmessage|addEventListener\s*\(\s*['"]message|importScripts|navigator|Intl|OffscreenCanvas/.test(head);
-      } catch (_) { return false; }
+        Object.defineProperty(URL, 'createObjectURL', {
+          value: wrappedCreate, configurable: true, writable: true,
+        });
+      } catch (_) {}
+    }
+    if (typeof origRevokeObjectURL === 'function') {
+      const wrappedRevoke = mark({
+        revokeObjectURL(url) {
+          try { blobRegistry.delete(String(url)); } catch (_) {}
+          return origRevokeObjectURL.apply(this, arguments);
+        }
+      }.revokeObjectURL, 'revokeObjectURL', 'revokeObjectURL');
+      try {
+        Object.defineProperty(URL, 'revokeObjectURL', {
+          value: wrappedRevoke, configurable: true, writable: true,
+        });
+      } catch (_) {}
+    }
+
+    const makeTempBlobUrl = (parts, type) => {
+      const b = new OriginalBlob(parts, { type: type || 'text/javascript' });
+      const u = origCreateObjectURL.call(URL, b);
+      setTimeout(() => { try { origRevokeObjectURL.call(URL, u); } catch (_) {} }, 5000);
+      return u;
     };
-    const PatchedBlob = function Blob() {
-      if (!new.target) return OriginalBlob.apply(this, arguments);
-      const args = Array.prototype.slice.call(arguments);
-      if (args.length > 0 && wantsPatch(args[0], args[1])) {
-        args[0] = [workerPatch + '\n', ...(Array.isArray(args[0]) ? args[0] : [args[0]])];
+
+    const buildNetworkBootstrap = (absUrl, isModule) => {
+      if (isModule) {
+        return makeTempBlobUrl([`${workerPatch}\nimport ${JSON.stringify(absUrl)};\n`], 'text/javascript');
       }
-      return Reflect.construct(OriginalBlob, args, new.target === PatchedBlob ? OriginalBlob : new.target);
+      const relFix = `(() => { const __b = ${JSON.stringify(absUrl)}; if (typeof importScripts === 'function') { const __ois = importScripts; self.importScripts = function(...urls) { return __ois(...urls.map(u => new URL(String(u), __b).href)); }; } if (typeof fetch === 'function') { const __of = fetch; self.fetch = function(input, init) { if (typeof input === 'string') { try { input = new URL(input, __b).href; } catch (_) {} } return __of.call(this, input, init); }; } })();`;
+      return makeTempBlobUrl([`${workerPatch}${relFix}\nimportScripts(${JSON.stringify(absUrl)});\n`], 'text/javascript');
     };
-    try {
-      Object.setPrototypeOf(PatchedBlob, OriginalBlob);
-      PatchedBlob.prototype = OriginalBlob.prototype;
-      Object.defineProperty(PatchedBlob, 'length', { value: OriginalBlob.length, configurable: true });
-      mark(PatchedBlob, 'Blob', 'Blob');
-      Object.defineProperty(window, 'Blob', { value: PatchedBlob, configurable: true, writable: true });
-      Object.defineProperty(OriginalBlob.prototype, 'constructor', { value: PatchedBlob, configurable: true, writable: true });
-    } catch (_) {}
+
+    const rewriteWorkerScript = (rawUrl, options) => {
+      const url = String(rawUrl);
+      if (url.startsWith('blob:') && blobRegistry.has(url)) {
+        const origBlob = blobRegistry.get(url);
+        return makeTempBlobUrl([`${workerPatch}\n`, origBlob], origBlob.type);
+      }
+      const head = /^data:(?:text|application)\/(?:x-)?(?:javascript|ecmascript)([^,]*),/i.exec(url);
+      if (head) {
+        const rest = url.slice(head[0].length);
+        return /;base64/i.test(head[1])
+          ? head[0] + btoa(workerPatch + '\n' + atob(decodeURIComponent(rest)))
+          : head[0] + encodeURIComponent(workerPatch + '\n') + rest;
+      }
+      const resolved = new URL(url, document.baseURI);
+      if ((resolved.protocol === 'http:' || resolved.protocol === 'https:') && resolved.origin === window.location.origin) {
+        const isModule = Boolean(options && options.type === 'module');
+        return buildNetworkBootstrap(resolved.href, isModule);
+      }
+      return null;
+    };
+
+    for (const ctorName of ['Worker', 'SharedWorker']) {
+      const OriginalCtor = window[ctorName];
+      if (typeof OriginalCtor !== 'function') continue;
+      const WrappedCtor = function(scriptURL, options) {
+        if (!new.target) return OriginalCtor.apply(this, arguments);
+        const args = Array.prototype.slice.call(arguments);
+        try {
+          const nextUrl = rewriteWorkerScript(args[0], args[1]);
+          if (nextUrl) args[0] = nextUrl;
+        } catch (_) {}
+        return Reflect.construct(OriginalCtor, args, new.target === WrappedCtor ? OriginalCtor : new.target);
+      };
+      try {
+        Object.setPrototypeOf(WrappedCtor, OriginalCtor);
+        WrappedCtor.prototype = OriginalCtor.prototype;
+        Object.defineProperty(WrappedCtor, 'length', { value: OriginalCtor.length, configurable: true });
+        mark(WrappedCtor, ctorName, ctorName);
+        Object.defineProperty(window, ctorName, { value: WrappedCtor, configurable: true, writable: true });
+        Object.defineProperty(OriginalCtor.prototype, 'constructor', { value: WrappedCtor, configurable: true, writable: true });
+      } catch (_) {}
+    }
   }
 })();
 """
@@ -803,35 +854,14 @@ def init_script(profile: dict[str, Any], *, has_proxy: bool = False, same_window
 
 
 async def install_worker_route(context: Any, profile: dict[str, Any]) -> None:
-    """Patch network-fetched Workers (Dedicated / Module / Shared / Service) in WebKit.
+    """No-op kept for API compatibility.
 
-    Every non-worker request goes straight through ``route.continue_()`` untouched
-    on WebKit's native network stack.
+    Same-origin HTTP, Blob, and data: Workers are now bootstrapped directly inside
+    ``_PAGE_TEMPLATE`` via ``importScripts`` / module ``import``, keeping 100% of
+    network requests on Apple WebKit's native CoreTLS/Safari stack instead of
+    Playwright's Node.js ``route.fetch()`` OpenSSL client.
     """
-    async def handle(route: Any) -> None:
-        try:
-            dest = (route.request.headers or {}).get("sec-fetch-dest", "").lower()
-            if dest not in {"worker", "sharedworker", "serviceworker"}:
-                await route.continue_()
-                return
-            response = await route.fetch()
-            content_type = (response.headers or {}).get("content-type", "").lower()
-            body = await response.body()
-            if response.status == 200 and "javascript" in content_type and len(body) <= ios_persona.MAX_PATCHED_BYTES:
-                patched = patch_webkit_worker_source(body, profile)
-                headers = {
-                    k: v for k, v in (response.headers or {}).items()
-                    if k.lower() not in {"content-length", "content-encoding", "transfer-encoding"}
-                }
-                await route.fulfill(status=response.status, headers=headers, body=patched)
-            else:
-                await route.fulfill(response=response, body=body)
-        except Exception as exc:
-            logger.debug("WebKit worker route fallback for %s: %s", profile.get("id"), exc)
-            with suppress(Exception):
-                await route.continue_()
-
-    await context.route("**/*", handle)
+    _ = (context, profile)
 
 
 async def launch_webkit_ios_context(

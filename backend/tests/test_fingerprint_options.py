@@ -358,3 +358,88 @@ def test_a_stale_stored_option_does_not_break_the_profile_list(app_client: TestC
     assert options["webrtc"] == "proxy"
     assert options["brand"] == "Edge"
     assert options["portable_cookies"] is True
+
+
+@pytest.mark.asyncio
+async def test_geoip_failure_without_cache_blocks_launch_fail_closed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    manager = BrowserManager(RuntimeConfig("windows", "native", "native-window", tmp_path))
+    monkeypatch.setattr(module, "fetch_proxy_geo", AsyncMock(side_effect=RuntimeError("all GeoIP providers timed out")))
+    manual_launch = MagicMock(return_value=MagicMock())
+    monkeypatch.setattr(module, "_launch_cloakbrowser_manual_process", manual_launch)
+
+    with pytest.raises(module.BrowserLaunchError, match="无法查询当前出口 IP"):
+        await manager.launch(_profile(tmp_path), launch_mode="manual")
+
+    manual_launch.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_fast_single_sample_launch_preserves_cached_rotating_ip(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    manager = BrowserManager(RuntimeConfig("windows", "native", "native-window", tmp_path))
+    monkeypatch.setattr(
+        module,
+        "fetch_proxy_geo",
+        AsyncMock(return_value={**GEO, "ip": "203.0.113.99", "rotating_ip": False, "exit_ips": ["203.0.113.99"], "single_sample": True}),
+    )
+    monkeypatch.setattr(module, "_launch_cloakbrowser_manual_process", MagicMock(return_value=MagicMock()))
+    monkeypatch.setattr(manager, "_watch_process", AsyncMock())
+
+    profile = {
+        **_profile(tmp_path),
+        "proxy_geo": {
+            **GEO,
+            "ip": "203.0.113.11",
+            "rotating_ip": True,
+            "exit_ips": ["203.0.113.11", "203.0.113.12"],
+            "connection_mode": "proxy",
+        },
+    }
+    running = await manager.launch(profile, launch_mode="manual")
+
+    assert running.proxy_geo is not None
+    assert running.proxy_geo["rotating_ip"] is True
+    assert "203.0.113.99" in running.proxy_geo["exit_ips"]
+    assert "203.0.113.11" in running.proxy_geo["exit_ips"]
+    assert "single_sample" not in running.proxy_geo
+
+
+@pytest.mark.asyncio
+async def test_manual_ask_geolocation_enables_network_only_circuit_breaker_and_no_google_api_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    manager = BrowserManager(RuntimeConfig("windows", "native", "native-window", tmp_path))
+    monkeypatch.setattr(module, "fetch_proxy_geo", AsyncMock(return_value=GEO))
+    manual_launch = MagicMock(return_value=MagicMock())
+    monkeypatch.setattr(module, "_launch_cloakbrowser_manual_process", manual_launch)
+    monkeypatch.setattr(manager, "_watch_process", AsyncMock())
+
+    await manager.launch(_profile(tmp_path), launch_mode="manual")
+
+    args = manual_launch.call_args.kwargs["args"]
+    assert any(module.SAFE_NO_CORELOCATION_FEATURE in arg for arg in args)
+    popen_kwargs = module._chrome_popen_kwargs(None, disable_google_api_keys=True)
+    assert popen_kwargs["env"]["GOOGLE_API_KEY"] == "no"
+    assert popen_kwargs["env"]["GOOGLE_DEFAULT_CLIENT_ID"] == "no"
+    assert "PATH" in popen_kwargs["env"]
+
+
+@pytest.mark.asyncio
+async def test_system_chrome_honors_explicit_geolocation_block(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    import json as _json
+
+    manager = BrowserManager(RuntimeConfig("windows", "native", "native-window", tmp_path))
+    monkeypatch.setattr(module, "fetch_proxy_geo", AsyncMock(return_value=GEO))
+    monkeypatch.setattr(module, "_launch_system_chrome_manual_process", MagicMock(return_value=MagicMock()))
+    monkeypatch.setattr(manager, "_watch_process", AsyncMock())
+
+    await manager.launch(
+        {
+            **_profile(tmp_path),
+            "browser_engine": "system_chrome",
+            "fingerprint_options": {"geolocation": "block"},
+        },
+        launch_mode="manual",
+    )
+
+    prefs = _json.loads((tmp_path / "profile" / "Default" / "Preferences").read_text())
+    assert prefs["profile"]["default_content_setting_values"]["geolocation"] == 2

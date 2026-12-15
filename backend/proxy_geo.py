@@ -15,62 +15,226 @@ logger = logging.getLogger(__name__)
 
 
 COUNTRY_LOCALE_DEFAULTS: dict[str, str] = {
+    "AE": "ar-AE",
+    "AF": "fa-AF",
+    "AL": "sq-AL",
+    "AM": "hy-AM",
+    "AO": "pt-AO",
     "AR": "es-AR",
+    "AT": "de-AT",
     "AU": "en-AU",
+    "AZ": "az-AZ",
+    "BA": "bs-BA",
+    "BD": "bn-BD",
+    "BE": "nl-BE",
+    "BG": "bg-BG",
+    "BH": "ar-BH",
+    "BN": "ms-BN",
+    "BO": "es-BO",
     "BR": "pt-BR",
+    "BY": "ru-BY",
     "CA": "en-CA",
+    "CH": "de-CH",
+    "CL": "es-CL",
+    "CM": "fr-CM",
     "CN": "zh-CN",
+    "CO": "es-CO",
+    "CR": "es-CR",
+    "CY": "el-CY",
+    "CZ": "cs-CZ",
     "DE": "de-DE",
+    "DK": "da-DK",
+    "DO": "es-DO",
+    "DZ": "ar-DZ",
+    "EC": "es-EC",
+    "EE": "et-EE",
+    "EG": "ar-EG",
     "ES": "es-ES",
+    "ET": "am-ET",
+    "FI": "fi-FI",
     "FR": "fr-FR",
     "GB": "en-GB",
+    "GE": "ka-GE",
+    "GH": "en-GH",
+    "GR": "el-GR",
+    "GT": "es-GT",
     "HK": "zh-HK",
+    "HN": "es-HN",
+    "HR": "hr-HR",
+    "HU": "hu-HU",
     "ID": "id-ID",
+    "IE": "en-IE",
+    "IL": "he-IL",
     "IN": "en-IN",
+    "IQ": "ar-IQ",
+    "IR": "fa-IR",
+    "IS": "is-IS",
     "IT": "it-IT",
+    "JM": "en-JM",
+    "JO": "ar-JO",
     "JP": "ja-JP",
+    "KE": "en-KE",
+    "KG": "ru-KG",
+    "KH": "km-KH",
     "KR": "ko-KR",
+    "KW": "ar-KW",
+    "KZ": "ru-KZ",
+    "LA": "lo-LA",
+    "LB": "ar-LB",
+    "LK": "en-LK",
+    "LT": "lt-LT",
+    "LU": "fr-LU",
+    "LV": "lv-LV",
+    "LY": "ar-LY",
+    "MA": "ar-MA",
+    "MD": "ro-MD",
+    "ME": "sr-ME",
+    "MK": "mk-MK",
+    "MM": "my-MM",
+    "MN": "mn-MN",
+    "MO": "zh-MO",
+    "MT": "en-MT",
     "MX": "es-MX",
     "MY": "ms-MY",
+    "MZ": "pt-MZ",
+    "NG": "en-NG",
+    "NI": "es-NI",
     "NL": "nl-NL",
+    "NO": "nb-NO",
+    "NP": "ne-NP",
+    "NZ": "en-NZ",
+    "OM": "ar-OM",
+    "PA": "es-PA",
+    "PE": "es-PE",
     "PH": "en-PH",
+    "PK": "en-PK",
+    "PL": "pl-PL",
+    "PR": "es-PR",
+    "PT": "pt-PT",
+    "PY": "es-PY",
+    "QA": "ar-QA",
+    "RO": "ro-RO",
+    "RS": "sr-RS",
     "RU": "ru-RU",
+    "RW": "en-RW",
+    "SA": "ar-SA",
+    "SE": "sv-SE",
     "SG": "en-SG",
+    "SI": "sl-SI",
+    "SK": "sk-SK",
+    "SN": "fr-SN",
+    "SV": "es-SV",
     "TH": "th-TH",
+    "TJ": "ru-TJ",
+    "TN": "ar-TN",
     "TR": "tr-TR",
+    "TT": "en-TT",
     "TW": "zh-TW",
+    "TZ": "en-TZ",
+    "UA": "uk-UA",
+    "UG": "en-UG",
     "US": "en-US",
+    "UY": "es-UY",
+    "UZ": "uz-UZ",
+    "VE": "es-VE",
     "VN": "vi-VN",
+    "ZA": "en-ZA",
+    "ZM": "en-ZM",
+    "ZW": "en-ZW",
 }
 
 
 COUNTRY_TIMEZONE_DEFAULTS: dict[str, str] = {
+    "AE": "Asia/Dubai",
     "AR": "America/Argentina/Buenos_Aires",
+    "AT": "Europe/Vienna",
     "AU": "Australia/Sydney",
+    "BD": "Asia/Dhaka",
+    "BE": "Europe/Brussels",
+    "BG": "Europe/Sofia",
+    "BH": "Asia/Bahrain",
+    "BO": "America/La_Paz",
     "BR": "America/Sao_Paulo",
     "CA": "America/Toronto",
+    "CH": "Europe/Zurich",
+    "CL": "America/Santiago",
     "CN": "Asia/Shanghai",
+    "CO": "America/Bogota",
+    "CR": "America/Costa_Rica",
+    "CZ": "Europe/Prague",
     "DE": "Europe/Berlin",
+    "DK": "Europe/Copenhagen",
+    "DO": "America/Santo_Domingo",
+    "DZ": "Africa/Algiers",
+    "EC": "America/Guayaquil",
+    "EE": "Europe/Tallinn",
+    "EG": "Africa/Cairo",
     "ES": "Europe/Madrid",
+    "FI": "Europe/Helsinki",
     "FR": "Europe/Paris",
     "GB": "Europe/London",
+    "GE": "Asia/Tbilisi",
+    "GR": "Europe/Athens",
+    "GT": "America/Guatemala",
     "HK": "Asia/Hong_Kong",
+    "HR": "Europe/Zagreb",
+    "HU": "Europe/Budapest",
     "ID": "Asia/Jakarta",
+    "IE": "Europe/Dublin",
+    "IL": "Asia/Jerusalem",
     "IN": "Asia/Kolkata",
     "IT": "Europe/Rome",
+    "JO": "Asia/Amman",
     "JP": "Asia/Tokyo",
+    "KE": "Africa/Nairobi",
+    "KH": "Asia/Phnom_Penh",
     "KR": "Asia/Seoul",
+    "KW": "Asia/Kuwait",
+    "KZ": "Asia/Almaty",
+    "LA": "Asia/Vientiane",
+    "LK": "Asia/Colombo",
+    "LT": "Europe/Vilnius",
+    "LU": "Europe/Luxembourg",
+    "LV": "Europe/Riga",
+    "MA": "Africa/Casablanca",
+    "MM": "Asia/Yangon",
+    "MN": "Asia/Ulaanbaatar",
+    "MO": "Asia/Macau",
     "MX": "America/Mexico_City",
     "MY": "Asia/Kuala_Lumpur",
+    "NG": "Africa/Lagos",
     "NL": "Europe/Amsterdam",
+    "NO": "Europe/Oslo",
+    "NP": "Asia/Kathmandu",
+    "NZ": "Pacific/Auckland",
+    "OM": "Asia/Muscat",
+    "PA": "America/Panama",
+    "PE": "America/Lima",
     "PH": "Asia/Manila",
+    "PK": "Asia/Karachi",
+    "PL": "Europe/Warsaw",
+    "PR": "America/Puerto_Rico",
+    "PT": "Europe/Lisbon",
+    "PY": "America/Asuncion",
+    "QA": "Asia/Qatar",
+    "RO": "Europe/Bucharest",
+    "RS": "Europe/Belgrade",
     "RU": "Europe/Moscow",
+    "SA": "Asia/Riyadh",
+    "SE": "Europe/Stockholm",
     "SG": "Asia/Singapore",
+    "SI": "Europe/Ljubljana",
+    "SK": "Europe/Bratislava",
     "TH": "Asia/Bangkok",
     "TR": "Europe/Istanbul",
     "TW": "Asia/Taipei",
+    "UA": "Europe/Kyiv",
     "US": "America/New_York",
+    "UY": "America/Montevideo",
+    "UZ": "Asia/Tashkent",
+    "VE": "America/Caracas",
     "VN": "Asia/Ho_Chi_Minh",
+    "ZA": "Africa/Johannesburg",
 }
 
 
@@ -165,6 +329,8 @@ async def _fetch_ipapi(client: httpx.AsyncClient) -> dict[str, Any]:
     resp = await client.get("https://ipapi.co/json/")
     resp.raise_for_status()
     data = resp.json()
+    if data.get("error") or not data.get("ip"):
+        raise ProxyGeoError(str(data.get("reason") or "ipapi.co lookup failed"))
     return _with_locale(_with_coordinates({
         "ip": data.get("ip"),
         "country": data.get("country_name"),
@@ -257,9 +423,16 @@ def _choose_geo_result(results: list[dict[str, Any]]) -> dict[str, Any]:
         (db for db, result in voters.items() if result["timezone"] == chosen_timezone),
         key=_preference,
     )
-    # The local database knows no ISP; show an online site's answer when one agrees.
+    # The local database knows no ISP; show an online site's answer when one agrees,
+    # and if MaxMind won a tie alone, still preserve the online ISP/ASN metadata.
     base_db = next((db for db in agreeing if db != MAXMIND_SOURCE), agreeing[0])
     chosen = dict(voters[base_db])
+    if not chosen.get("org"):
+        for candidate in results:
+            if candidate.get("source") != MAXMIND_SOURCE and (candidate.get("org") or candidate.get("asn")):
+                chosen["org"] = chosen.get("org") or candidate.get("org")
+                chosen["asn"] = chosen.get("asn") or candidate.get("asn")
+                break
     chosen["source"] = "majority: " + ", ".join(agreeing)
     return chosen
 
@@ -336,17 +509,27 @@ def exit_ip_spread(results: list[dict[str, Any]]) -> tuple[list[str], bool]:
     return ips, any(count > 1 for count in families.values())
 
 
+def _ip_version(value: Any) -> int | None:
+    if not value:
+        return None
+    try:
+        return ipaddress.ip_address(str(value)).version
+    except ValueError:
+        return None
+
+
 FAST_SECOND_VOTE_GRACE_SECONDS = 0.06
+FAST_IPV4_PREFER_SECONDS = 0.60
 
 
 async def fetch_proxy_geo(proxy: str | None, *, fast: bool = False) -> dict[str, Any]:
     """Query external GeoIP providers for ``proxy``'s exit IP, timezone, and locale.
 
-    When ``fast=True`` (used during browser launch), all providers still race in
-    parallel, but as soon as the first valid exit IP arrives and has a timezone
-    (verified/enriched by the local offline MaxMind GeoLite2 database in <1 ms),
-    remaining slower HTTP lookups are cancelled immediately instead of waiting
-    up to 8 seconds for the slowest endpoint.
+    When ``fast=True`` (used during browser launch), all providers race in
+    parallel. To prevent dual-stack exits from randomly locking WebRTC to IPv6,
+    an IPv4 answer is preferred (waiting briefly if an IPv6 answer arrives first),
+    and single-connection samples are tagged with ``single_sample=True`` so
+    previously detected ``rotating_ip`` warnings are not overwritten.
     """
     errors: list[str] = []
     async with httpx.AsyncClient(
@@ -356,10 +539,10 @@ async def fetch_proxy_geo(proxy: str | None, *, fast: bool = False) -> dict[str,
     ) as client:
         results: list[dict[str, Any]] = []
         providers = (
-            _fetch_ipwho,
             _fetch_ipinfo,
-            _fetch_ipwhois_app,
             _fetch_ip_api,
+            _fetch_ipwho,
+            _fetch_ipwhois_app,
             _fetch_ipapi,
         )
 
@@ -384,26 +567,40 @@ async def fetch_proxy_geo(proxy: str | None, *, fast: bool = False) -> dict[str,
                 asyncio.create_task(ask(provider)) for provider in providers
             }
             local_fast: dict[str, Any] | None = None
+            first_v6_mono: float | None = None
             try:
                 while pending:
+                    wait_timeout: float | None = None
+                    if first_v6_mono is not None:
+                        remaining = FAST_IPV4_PREFER_SECONDS - (asyncio.get_running_loop().time() - first_v6_mono)
+                        if remaining <= 0:
+                            break
+                        wait_timeout = remaining
                     done, pending = await asyncio.wait(
-                        pending, return_when=asyncio.FIRST_COMPLETED
+                        pending,
+                        timeout=wait_timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
+                    if not done:
+                        break
                     for task in done:
                         result, error = task.result()
                         if result is not None:
                             results.append(result)
-                            if local_fast is None and result.get("ip"):
-                                local_fast = _maxmind_lookup(str(result["ip"]))
+                            if result.get("ip") and (local_fast is None or _ip_version(result["ip"]) == 4):
+                                looked = _maxmind_lookup(str(result["ip"]))
+                                if looked is not None:
+                                    local_fast = looked
                         if error is not None:
                             errors.append(error)
-                    if results and (
-                        local_fast is not None
-                        or any(r.get("timezone") for r in results)
-                    ):
-                        # Drain any sibling answer that already arrived within a
-                        # tiny grace window without holding up the launch.
-                        if pending and local_fast is None and FAST_SECOND_VOTE_GRACE_SECONDS > 0:
+
+                    has_tz = local_fast is not None or any(r.get("timezone") for r in results)
+                    if not (results and has_tz):
+                        continue
+
+                    has_ipv4 = any(_ip_version(r.get("ip")) == 4 for r in results)
+                    if has_ipv4:
+                        if pending and len(results) < 2 and FAST_SECOND_VOTE_GRACE_SECONDS > 0:
                             extra_done, pending = await asyncio.wait(
                                 pending, timeout=FAST_SECOND_VOTE_GRACE_SECONDS
                             )
@@ -414,6 +611,8 @@ async def fetch_proxy_geo(proxy: str | None, *, fast: bool = False) -> dict[str,
                                 if error is not None:
                                     errors.append(error)
                         break
+                    if first_v6_mono is None:
+                        first_v6_mono = asyncio.get_running_loop().time()
             finally:
                 if pending:
                     for task in pending:
@@ -422,11 +621,20 @@ async def fetch_proxy_geo(proxy: str | None, *, fast: bool = False) -> dict[str,
 
     if results:
         exit_ips, rotating = exit_ip_spread(results)
-        # The address most sites saw is the exit; MaxMind gets a vote on it too.
-        seen = Counter(str(result["ip"]) for result in results if result.get("ip"))
-        local = _maxmind_lookup(seen.most_common(1)[0][0]) if seen else None
+        # Prefer IPv4 as the canonical exit IP on dual-stack connections so
+        # --fingerprint-webrtc-ip aligns with standard IPv4 web traffic.
+        v4_ips = [str(r["ip"]) for r in results if _ip_version(r.get("ip")) == 4]
+        all_ips = [str(r["ip"]) for r in results if r.get("ip")]
+        preferred_pool = v4_ips or all_ips
+        canonical_ip = Counter(preferred_pool).most_common(1)[0][0] if preferred_pool else None
+        local = _maxmind_lookup(canonical_ip) if canonical_ip else None
         chosen = _choose_geo_result([*results, local] if local else results)
+        if canonical_ip:
+            chosen["ip"] = canonical_ip
         chosen["exit_ips"], chosen["rotating_ip"] = exit_ips, rotating
+        if fast:
+            family_samples = Counter(_ip_version(r.get("ip")) for r in results if _ip_version(r.get("ip")))
+            chosen["single_sample"] = bool(not rotating and max(family_samples.values(), default=0) < 2)
         return chosen
 
     raise ProxyGeoError("出口 IP 查询站全部没有回答（" + "; ".join(errors) + "）")
