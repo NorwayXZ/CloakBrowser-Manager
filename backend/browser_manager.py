@@ -1342,13 +1342,17 @@ def _launch_cloakbrowser_manual_process(
         raise RuntimeError(f"CloakBrowser binary was not found: {browser_path}")
 
     extra_args = list(args or [])
+    is_non_pro_binary = binary_path is not None and "-pro" not in os.fspath(binary_path)
     if proxy and not _has_chrome_arg(extra_args, "--proxy-server"):
-        # By default the license check goes direct, so cloakbrowser.dev must
-        # bypass the proxy and its resolver lockdown; with the license routed
-        # through the proxy it must not.
+        # By default the Pro license check goes direct, so cloakbrowser.dev must
+        # bypass the proxy; open-source non-Pro kernels (e.g. 145) have no online
+        # license check at all and keep all traffic behind the profile proxy.
         extra_args.extend(_chrome_proxy_args(
             proxy,
-            bypass_license_host=not _has_chrome_arg(extra_args, LICENSE_THROUGH_PROXY_ARG),
+            bypass_license_host=(
+                not is_non_pro_binary
+                and not _has_chrome_arg(extra_args, LICENSE_THROUGH_PROXY_ARG)
+            ),
         ))
     if user_agent:
         _append_chrome_arg_once(extra_args, "--user-agent", user_agent)
@@ -1391,11 +1395,14 @@ def _launch_cloakbrowser_manual_process(
     # binary. Manual native launches bypass Playwright, so they must do the
     # same explicitly; otherwise the binary can exit with a license denial.
     base_env = env or os.environ.copy()
-    denial_path = mint_denial_file() if resolve_license_key() else None
-    launch_env = build_launch_env(
-        user_env=base_env,
-        status_file=denial_path,
-    )
+    if is_non_pro_binary:
+        launch_env: dict[str, str] | None = base_env
+    else:
+        denial_path = mint_denial_file() if resolve_license_key() else None
+        launch_env = build_launch_env(
+            user_env=base_env,
+            status_file=denial_path,
+        )
 
     with _macos_application_locale(locale):
         process = subprocess.Popen(
@@ -2610,6 +2617,7 @@ class RunningProfile:
     headless: bool = False
     kernel_version: str | None = None
     user_data_dir: Path | None = None
+    uses_pro_seat: bool = True
 
 
 class BrowserManager:
@@ -3671,8 +3679,19 @@ class BrowserManager:
                 browser_process = getattr(context, "_cloak_browser_process", None)
 
             launched_kernel_ver: str | None = None
+            uses_pro_seat = False
             if browser_engine == "cloakbrowser":
                 launched_bin = getattr(browser_process, "_cloak_binary_path", None)
+                bin_ref = launched_bin if isinstance(launched_bin, Path) else profile_binary_path
+                if bin_ref is not None:
+                    uses_pro_seat = "-pro" in os.fspath(bin_ref)
+                else:
+                    try:
+                        from cloakbrowser.license import resolve_license_key
+
+                        uses_pro_seat = bool(resolve_license_key())
+                    except Exception:
+                        uses_pro_seat = True
                 launched_kernel_ver = (
                     profile_kernel_version
                     or (_version_core(_cached_binary_version(launched_bin)) if isinstance(launched_bin, Path) else None)
@@ -3708,6 +3727,7 @@ class BrowserManager:
                 headless=effective_headless,
                 kernel_version=launched_kernel_ver,
                 user_data_dir=user_data_dir,
+                uses_pro_seat=uses_pro_seat,
             )
             if context is not None:
                 context.on(
@@ -3773,7 +3793,7 @@ class BrowserManager:
                 ws_port,
                 cdp_port if cdp_port is not None else "none",
             )
-            if browser_engine == "cloakbrowser":
+            if browser_engine == "cloakbrowser" and uses_pro_seat:
                 self._note_cloak_seat_event()
             return running
 
@@ -3798,7 +3818,8 @@ class BrowserManager:
             if isinstance(exc, BrowserLaunchError) and "授权并发已满" in str(exc):
                 self._note_cloak_seat_event(denied=True)
                 other_cloak = [
-                    r for r in self.running.values() if r.browser_engine == "cloakbrowser"
+                    r for r in self.running.values()
+                    if r.browser_engine == "cloakbrowser" and getattr(r, "uses_pro_seat", True)
                 ]
                 if not other_cloak:
                     raise BrowserLaunchError(
@@ -4107,7 +4128,7 @@ class BrowserManager:
             await self.vnc.stop_vnc(running.display)
         if running.cdp_port is not None:
             self._release_cdp_port(running.cdp_port)
-        if running.browser_engine == "cloakbrowser":
+        if running.browser_engine == "cloakbrowser" and getattr(running, "uses_pro_seat", True):
             self._note_cloak_seat_event(closed=True)
 
     async def _on_browser_closed(self, profile_id: str, *, exit_reason: str = "浏览器关闭"):

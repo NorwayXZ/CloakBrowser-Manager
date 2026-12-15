@@ -5,6 +5,7 @@ import { cn } from "../../shared/lib/cn";
 import { Badge, Banner, Button, Checkbox, Dialog, FormField, Input, Select, Textarea, useToast } from "../../ui";
 import { useQueryClient } from "@tanstack/react-query";
 import { profileKeys, profilesApi, useDeviceTemplates, useInvalidateProfiles, useSentenceOptions } from "./api";
+import { useInstalledKernels } from "../editor/api";
 import { DISPOSABLE_REGIONS } from "./format";
 import type { DeviceTemplate, SentenceAssembled, SentenceDraft, SentenceOptions } from "./types";
 
@@ -17,7 +18,10 @@ function message(error: unknown) {
 export function DisposableDialog({ onClose, onCreated }: { onClose: () => void; onCreated: (id: string) => void }) {
   const toast = useToast();
   const invalidate = useInvalidateProfiles();
+  const kernels = useInstalledKernels();
+  const ossKernels = (kernels.data?.installed_kernels ?? []).filter((k) => !k.pro);
   const [region, setRegion] = useState("US");
+  const [kernelVersion, setKernelVersion] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -25,7 +29,18 @@ export function DisposableDialog({ onClose, onCreated }: { onClose: () => void; 
     setBusy(true);
     setError(null);
     try {
-      const profile = await profilesApi.createDisposable(region);
+      let profile = await profilesApi.createDisposable(region);
+      if (kernelVersion) {
+        const major = Number.parseInt(kernelVersion, 10);
+        const nextOpts =
+          Number.isFinite(major) && major > 0 && major < 151 && profile.fingerprint_options
+            ? { ...profile.fingerprint_options, portable_cookies: false }
+            : profile.fingerprint_options;
+        profile = await profilesApi.update(profile.id, {
+          kernel_version: kernelVersion,
+          fingerprint_options: nextOpts,
+        });
+      }
       await invalidate();
       toast.show({ tone: "success", title: `已创建「${profile.name}」`, description: "用完可以在详情里永久删除。" });
       onCreated(profile.id);
@@ -65,6 +80,18 @@ export function DisposableDialog({ onClose, onCreated }: { onClose: () => void; 
             ))}
           </Select>
         </FormField>
+        {ossKernels.length > 0 && (
+          <FormField label="防检测内核版本" description="选 145 开源版不占免费 1 窗授权名额，可无限多开。">
+            <Select value={kernelVersion} onChange={(event) => setKernelVersion(event.target.value)}>
+              <option value="">跟随默认最新内核（Pro 授权版）</option>
+              {ossKernels.map((k) => (
+                <option key={k.name} value={k.version}>
+                  {`${k.version}（开源免授权 · 可无限同时多开）`}
+                </option>
+              ))}
+            </Select>
+          </FormField>
+        )}
         {error && <Banner tone="danger" title="没有创建成功">{error}</Banner>}
       </div>
     </Dialog>
@@ -196,8 +223,11 @@ function SentencePreview({
 }) {
   const toast = useToast();
   const invalidate = useInvalidateProfiles();
+  const kernels = useInstalledKernels();
+  const ossKernels = (kernels.data?.installed_kernels ?? []).filter((k) => !k.pro);
   const { spec, assembled } = draft;
   const [name, setName] = useState(assembled.name);
+  const [kernelVersion, setKernelVersion] = useState("");
   const [country, setCountry] = useState(spec.country);
   const [city, setCity] = useState(spec.city ?? "");
   const [timezone, setTimezone] = useState(assembled.timezone);
@@ -267,7 +297,21 @@ function SentencePreview({
     setCreating(true);
     setError(null);
     try {
-      const created = await profilesApi.sentenceCreate(sentence, payload);
+      let created = await profilesApi.sentenceCreate(sentence, payload);
+      if (kernelVersion) {
+        const major = Number.parseInt(kernelVersion, 10);
+        const nextOpts =
+          Number.isFinite(major) && major > 0 && major < 151 && created.fingerprint_options
+            ? { ...created.fingerprint_options, portable_cookies: false }
+            : created.fingerprint_options;
+        created = {
+          ...(await profilesApi.update(created.id, {
+            kernel_version: kernelVersion,
+            fingerprint_options: nextOpts,
+          })),
+          warnings: created.warnings,
+        };
+      }
       await invalidate();
       toast.show({
         tone: "success",
@@ -382,6 +426,22 @@ function SentencePreview({
               ))}
             </Select>
           </FormField>
+          {ossKernels.length > 0 && (
+            <FormField
+              label="防检测内核版本"
+              className="sm:col-span-2"
+              description="选 145 开源版不走授权码校验、不占免费 1 窗名额，可同时无限多开。"
+            >
+              <Select value={kernelVersion} onChange={(event) => setKernelVersion(event.target.value)}>
+                <option value="">跟随默认最新内核（Pro 授权版）</option>
+                {ossKernels.map((k) => (
+                  <option key={k.name} value={k.version}>
+                    {`${k.version}（开源免授权 · 可无限同时多开）`}
+                  </option>
+                ))}
+              </Select>
+            </FormField>
+          )}
         </div>
 
         <fieldset>

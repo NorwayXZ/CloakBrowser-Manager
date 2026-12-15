@@ -10,7 +10,7 @@ import { useNavigate } from "react-router";
 import { log } from "../../shared/log/logger";
 import { useToast } from "../../ui";
 import { profileKeys, profilesApi, useInvalidateProfiles } from "./api";
-import { isRunning } from "./format";
+import { isOpenSourceCloakKernel, isRunning } from "./format";
 import { PreflightDialog, type PreflightEntry } from "./PreflightDialog";
 import type { LaunchMode, Profile } from "./types";
 
@@ -47,7 +47,13 @@ export function LaunchProvider({ children }: { children: ReactNode }) {
   const getRunningCloakOthers = useCallback(
     (excludeIds: ReadonlySet<string>): Profile[] => {
       const list = queryClient.getQueryData<Profile[]>(profileKeys.list) ?? [];
-      return list.filter((profile) => isRunning(profile) && !excludeIds.has(profile.id) && profile.browser_engine === "cloakbrowser");
+      return list.filter(
+        (profile) =>
+          isRunning(profile) &&
+          !excludeIds.has(profile.id) &&
+          profile.browser_engine === "cloakbrowser" &&
+          !isOpenSourceCloakKernel(profile.kernel_version),
+      );
     },
     [queryClient],
   );
@@ -174,7 +180,9 @@ export function LaunchProvider({ children }: { children: ReactNode }) {
 
   const runningConflict = pending
     ? pending.entries.some(
-        (entry) => entry.result.browser_engine === "cloakbrowser" || entry.profile.browser_engine === "cloakbrowser",
+        (entry) =>
+          (entry.result.browser_engine === "cloakbrowser" || entry.profile.browser_engine === "cloakbrowser") &&
+          !isOpenSourceCloakKernel(entry.profile.kernel_version),
       )
       ? getRunningCloakOthers(new Set(pending.entries.map((entry) => entry.profile.id)))
       : []

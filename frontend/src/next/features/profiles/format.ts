@@ -98,9 +98,22 @@ export function locationTitle(profile: Pick<Profile, "proxy" | "proxy_geo">): st
   return [country, locationText(profile)].filter(Boolean).join(" · ");
 }
 
-export function engineLabel(profile: Pick<Profile, "browser_engine">): string {
+export function isOpenSourceCloakKernel(version?: string | null): boolean {
+  if (!version) return false;
+  const major = Number.parseInt(version, 10);
+  return Number.isFinite(major) && major > 0 && major < 150;
+}
+
+export function engineLabel(profile: Pick<Profile, "browser_engine" | "kernel_version">): string {
   if (profile.browser_engine === "webkit") return "苹果 WebKit";
-  return profile.browser_engine === "cloakbrowser" ? "防检测浏览器" : "稳定原生";
+  if (profile.browser_engine === "cloakbrowser") {
+    if (isOpenSourceCloakKernel(profile.kernel_version)) {
+      const major = Number.parseInt(profile.kernel_version!, 10);
+      return `防检测浏览器 · ${major} 开源多开`;
+    }
+    return "防检测浏览器";
+  }
+  return "稳定原生";
 }
 
 export function hasLaunchFailure(profile: Pick<Profile, "status" | "last_exit_reason">): boolean {
@@ -178,6 +191,7 @@ export function duplicatePayload(profile: Profile): ProfileCreate {
   return {
     name: `${profile.name} 副本`,
     browser_engine: engine === "cloakbrowser" || engine === "system_chrome" || engine === "webkit" || engine === "auto" ? engine : "auto",
+    ...(isOpenSourceCloakKernel(profile.kernel_version) ? { kernel_version: profile.kernel_version } : {}),
     device_profile: profile.device_profile,
     fingerprint_seed: null,
     proxy: profile.proxy,

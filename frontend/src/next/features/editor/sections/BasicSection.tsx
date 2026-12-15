@@ -1,8 +1,8 @@
 import { Download, FileDown, Plus } from "lucide-react";
 import { forwardRef, useState } from "react";
-import { Banner, Button, FormField, Hint, Input, Section, Segmented, Select, Textarea } from "../../../ui";
+import { Badge, Banner, Button, FormField, Hint, Input, Section, Segmented, Select, Textarea } from "../../../ui";
 import type { ProfileGroup } from "../../profiles/types";
-import { downloadCookieExport, editorApi } from "../api";
+import { downloadCookieExport, editorApi, type KernelChoicesOverview } from "../api";
 import { getDeviceProfileFamiliesForExactPlatform, getDeviceProfilesForExactPlatform, getDevicePlatformForHost } from "../deviceProfiles";
 import { ACCOUNT_PLATFORM_OPTIONS, defaultCookieDomain, normalizeFormEngine, platformLabel, selectedDevice } from "../model";
 import type { CookieExportFormat, HostOS } from "../types";
@@ -18,13 +18,15 @@ export const BasicSection = forwardRef<HTMLInputElement, {
   editor: Editor;
   profileId: string | null;
   kernelVersion?: string | null;
+  hasBeenOpened?: boolean;
+  kernelChoices?: KernelChoicesOverview | null;
   groups: ProfileGroup[];
   hostOS: HostOS | null;
   nameError: string | null;
   onNameChange: () => void;
   /** The Apple device the kernel builds from this seed, once a launch has seen it. */
   seedDeviceLabel?: string | null;
-}>(function BasicSection({ editor, profileId, kernelVersion, groups, hostOS, nameError, onNameChange, seedDeviceLabel }, nameRef) {
+}>(function BasicSection({ editor, profileId, kernelVersion, hasBeenOpened = false, kernelChoices = null, groups, hostOS, nameError, onNameChange, seedDeviceLabel }, nameRef) {
   const { form, set } = editor;
   const engine = normalizeFormEngine(form.browser_engine);
   const platform = getDevicePlatformForHost(hostOS);
@@ -123,6 +125,14 @@ export const BasicSection = forwardRef<HTMLInputElement, {
             )}
           </Select>
         </FormField>
+        {engine === "cloakbrowser" && !ios && (
+          <KernelVersionPicker
+            selectedVersion={form.kernel_version ?? ""}
+            lockedVersion={hasBeenOpened ? (kernelVersion || form.kernel_version || null) : null}
+            kernelChoices={kernelChoices}
+            onChange={(next) => editor.changeKernelVersion(next || null)}
+          />
+        )}
         <FormField
           label="设备型号"
           description={
@@ -314,5 +324,104 @@ function CookieField({ editor, profileId }: { editor: Editor; profileId: string 
         </div>
       )}
     </div>
+  );
+}
+
+function KernelVersionPicker({
+  selectedVersion,
+  lockedVersion,
+  kernelChoices,
+  onChange,
+}: {
+  selectedVersion: string;
+  lockedVersion: string | null;
+  kernelChoices: KernelChoicesOverview | null;
+  onChange: (version: string) => void;
+}) {
+  const installed = kernelChoices?.installed_kernels ?? [];
+  const openSourceKernels = installed.filter((k) => !k.pro);
+  const proKernels = installed.filter((k) => k.pro);
+  const defaultActiveVer = kernelChoices?.version || installed.find((k) => k.in_use)?.version || "";
+  const isFreeTier = kernelChoices?.license?.tier === "free";
+
+  if (lockedVersion) {
+    const matched = installed.find((k) => k.version === lockedVersion);
+    const isOss = matched ? !matched.pro : Number.parseInt(lockedVersion, 10) > 0 && Number.parseInt(lockedVersion, 10) < 150;
+    return (
+      <FormField
+        label="防检测内核版本"
+        description="已经打开使用过的环境会固定原内核版本，防止跨版本降级导致已登录 Cookie 失效或指纹突变。"
+      >
+        <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-surface-2 px-3 py-2 text-xs text-fg">
+          <span className="font-mono font-semibold">{lockedVersion}</span>
+          <Badge tone={isOss ? "success" : "info"}>
+            {isOss ? "开源免授权 · 不占名额 · 可无限多开" : "Pro 授权内核 · 已锁定保护"}
+          </Badge>
+        </div>
+      </FormField>
+    );
+  }
+
+  if (installed.length === 0 && !selectedVersion) {
+    return null;
+  }
+
+  const primaryOss = openSourceKernels[0] ?? null;
+  const selectedMatched = installed.find((k) => k.version === selectedVersion);
+  const selectedIsOss =
+    selectedVersion !== "" &&
+    (selectedMatched ? !selectedMatched.pro : Number.parseInt(selectedVersion, 10) > 0 && Number.parseInt(selectedVersion, 10) < 150);
+
+  return (
+    <FormField
+      label="防检测内核版本"
+      description={
+        selectedIsOss
+          ? `已选开源免授权内核 ${selectedVersion}：完全不走授权码校验，不占用免费版那 1 个并发名额，可同时无限多开多个窗口（甚至可与 158 Pro 窗口同时并排打开）。`
+          : primaryOss
+            ? `默认跟随最新 Pro 内核${isFreeTier ? "（免费授权同时限开 1 窗）" : ""}；如果你想同时多开多个窗口、不占授权名额，可直接切到本机已安装的 ${primaryOss.version} 开源版内核。`
+            : "新建环境在首次打开前可指定本机已安装的内核版本；首次打开后会自动固定以保护登录状态。"
+      }
+    >
+      <div className="flex flex-col gap-2">
+        <Select
+          aria-label="防检测内核版本"
+          value={selectedVersion}
+          onChange={(event) => onChange(event.target.value)}
+        >
+          <option value="">
+            {defaultActiveVer
+              ? `跟随当前默认最新内核（${defaultActiveVer}${isFreeTier ? " · Pro 免费授权限同时 1 窗" : ""}）`
+              : "跟随当前默认最新内核"}
+          </option>
+          {openSourceKernels.map((k) => (
+            <option key={k.name} value={k.version}>
+              {`${k.version}（开源免授权版 · 不占名额 · 可无限同时多开 ★）`}
+            </option>
+          ))}
+          {proKernels
+            .filter((k) => k.version !== defaultActiveVer)
+            .map((k) => (
+              <option key={k.name} value={k.version}>
+                {`${k.version}（历史 Pro 内核 · 共享授权名额）`}
+              </option>
+            ))}
+          {selectedVersion && !installed.some((k) => k.version === selectedVersion) && (
+            <option value={selectedVersion}>{selectedVersion}</option>
+          )}
+        </Select>
+        {primaryOss && selectedVersion !== primaryOss.version && (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onChange(primaryOss.version)}
+              className="inline-flex items-center gap-1.5 rounded-full border border-success/45 bg-success-soft/80 px-2.5 py-1 text-xs font-medium text-success transition-colors hover:border-success hover:bg-success-soft"
+            >
+              <span>{`一键选用 ${primaryOss.version} 开源内核（免授权 · 不限同时多开）`}</span>
+            </button>
+          </div>
+        )}
+      </div>
+    </FormField>
   );
 }

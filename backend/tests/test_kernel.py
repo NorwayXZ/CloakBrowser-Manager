@@ -490,3 +490,22 @@ async def test_existing_profiles_keep_old_kernel_while_new_profiles_bind_latest(
     await mgr.launch(new_profile, launch_mode="manual")
     assert "binary_path" not in launched_calls[-1]
     assert db.get_profile(new_profile["id"])["kernel_version"] == "158.0.8127.36.1"
+    assert mgr.running[new_profile["id"]].uses_pro_seat is True
+
+    # 4. Brand-new profile explicitly pinned to 145 open-source kernel runs 145 non-Pro binary
+    # and does NOT consume a Pro license seat (uses_pro_seat is False)!
+    from backend import cloak_runtime
+
+    exe_145 = _make_platform_kernel_exe(wrapper.cache, "chromium-145.0.7632.109.2")
+    cloak_runtime._KERNEL_SCAN_CACHE.clear()
+    oss_profile = db.create_profile(
+        name="Multi-Open 145",
+        browser_engine="cloakbrowser",
+        kernel_version="145.0.7632.109.2",
+        platform="macos",
+    )
+    assert oss_profile["kernel_version"] == "145.0.7632.109.2"
+    running_145 = await mgr.launch(oss_profile, launch_mode="manual")
+    assert launched_calls[-1]["binary_path"] == exe_145
+    assert launched_calls[-1]["kernel_version"] == "145.0.7632.109.2"
+    assert running_145.uses_pro_seat is False

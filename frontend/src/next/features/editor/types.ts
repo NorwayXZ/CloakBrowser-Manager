@@ -31,6 +31,7 @@ export interface FingerprintOptions {
 export interface EditorForm {
   name: string;
   browser_engine?: BrowserEngine | null;
+  kernel_version?: string | null;
   device_profile?: string | null;
   fingerprint_seed?: number | null;
   proxy?: string | null;

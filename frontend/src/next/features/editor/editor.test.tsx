@@ -548,4 +548,33 @@ describe("saving and leaving", () => {
     const body = await create(fetchMock);
     expect(body).toMatchObject({ platform: "ios", device_profile: "iphone_15", browser_engine: "webkit", screen_width: 393, screen_height: 852 });
   });
+
+  it("lets a new CloakBrowser environment explicitly pick the 145 open-source unlimited-multi-open kernel", async () => {
+    const { fetchMock } = await openEditor("/profiles/new", "macos", [2560, 1440], [
+      {
+        path: "/api/kernel",
+        respond: {
+          version: "158.0.8127.36.1",
+          license: { tier: "free", plan: "free", can_pin: false, key_stored: true },
+          installed_kernels: [
+            { name: "chromium-158.0.8127.36.1-pro", version: "158.0.8127.36.1", pro: true, size_bytes: 100, in_use: true, profiles_count: 10 },
+            { name: "chromium-145.0.7632.109.2", version: "145.0.7632.109.2", pro: false, size_bytes: 100, in_use: false, profiles_count: 0 },
+          ],
+        },
+      },
+    ]);
+
+    const quickOssBtn = await screen.findByRole("button", { name: /一键选用 145\.0\.7632\.109\.2 开源内核/ });
+    fireEvent.click(quickOssBtn);
+    expect(screen.getByLabelText("防检测内核版本")).toHaveValue("145.0.7632.109.2");
+
+    setName("多开辅助号 145");
+    const body = await create(fetchMock);
+    expect(body).toMatchObject({
+      name: "多开辅助号 145",
+      browser_engine: "cloakbrowser",
+      kernel_version: "145.0.7632.109.2",
+    });
+    expect((body as { fingerprint_options?: { portable_cookies?: boolean } }).fingerprint_options?.portable_cookies).toBe(false);
+  });
 });

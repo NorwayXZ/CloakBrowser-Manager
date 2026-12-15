@@ -10,7 +10,7 @@ import { useManagerStatus } from "../app/api";
 import { profileKeys, profilesApi, useGroups, useProfiles } from "../profiles/api";
 import { useProfileActions } from "../profiles/actions";
 import type { Profile, ProfileCreate } from "../profiles/types";
-import { useProxyPresets } from "./api";
+import { useInstalledKernels, useProxyPresets, type KernelChoicesOverview } from "./api";
 import { SECTIONS, type EditorState } from "./model";
 import { AdvancedSection } from "./sections/AdvancedSection";
 import { BasicSection } from "./sections/BasicSection";
@@ -39,6 +39,7 @@ export function EditorPage({
   const profiles = useProfiles();
   const groups = useGroups();
   const presets = useProxyPresets();
+  const installedKernels = useInstalledKernels();
 
   if (status.isPending || (mode === "edit" && profiles.isPending)) return <EditorSkeleton />;
   // A failed background refetch must not unmount the open editor (and its unsaved edits).
@@ -62,6 +63,7 @@ export function EditorPage({
       hostScreen={status.data?.host_screen ?? null}
       groups={mergedGroups}
       presets={presets.data ?? []}
+      kernelChoices={installedKernels.data ?? null}
       returnTo={backTo}
       defaultGroup={defaultGroup}
     />
@@ -84,6 +86,7 @@ function Editor({
   hostScreen,
   groups,
   presets,
+  kernelChoices,
   returnTo,
   defaultGroup,
 }: {
@@ -92,6 +95,7 @@ function Editor({
   hostScreen: number[] | null;
   groups: Parameters<typeof BasicSection>[0]["groups"];
   presets: Parameters<typeof ProxySection>[0]["presets"];
+  kernelChoices: KernelChoicesOverview | null;
   returnTo: string;
   defaultGroup?: string;
 }) {
@@ -298,7 +302,19 @@ function Editor({
                 {saveError}
               </Banner>
             )}
-            <BasicSection ref={nameRef} editor={editor} profileId={profile?.id ?? null} kernelVersion={profile?.kernel_version ?? null} groups={groups} hostOS={hostOS} nameError={nameError} onNameChange={() => setNameError(null)} seedDeviceLabel={seedDeviceLabel(profile)} />
+            <BasicSection
+              ref={nameRef}
+              editor={editor}
+              profileId={profile?.id ?? null}
+              kernelVersion={profile?.kernel_version ?? null}
+              hasBeenOpened={Boolean(profile?.last_opened_at)}
+              kernelChoices={kernelChoices}
+              groups={groups}
+              hostOS={hostOS}
+              nameError={nameError}
+              onNameChange={() => setNameError(null)}
+              seedDeviceLabel={seedDeviceLabel(profile)}
+            />
             <ProxySection editor={editor} presets={presets} />
             <FingerprintSection editor={editor} hostOS={hostOS} hostScreen={hostScreen} isEdit={isEdit} />
             <MoreFingerprintSection editor={editor} hostOS={hostOS} />

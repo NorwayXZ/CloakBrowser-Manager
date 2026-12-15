@@ -16,11 +16,28 @@ const enc = encodeURIComponent;
 
 export const editorKeys = {
   proxyPresets: ["proxy-presets", "list"] as const,
+  installedKernels: ["editor", "installed-kernels"] as const,
   warmupTargets: ["warmup", "targets"] as const,
   warmup: (id: string) => ["profiles", id, "warmup"] as const,
   scripts: (id: string) => ["profiles", id, "warmup-scripts"] as const,
   automationHours: ["automation", "hours"] as const,
 };
+
+export interface InstalledKernelChoice {
+  name: string;
+  version: string;
+  pro: boolean;
+  in_use: boolean;
+}
+
+export interface KernelChoicesOverview {
+  version: string | null;
+  license: {
+    tier: "none" | "free" | "paid" | "invalid" | "unknown";
+    plan?: string | null;
+  };
+  installed_kernels: InstalledKernelChoice[];
+}
 
 export const editorApi = {
   proxyPresets: () => request<ProxyPreset[]>("/api/proxy-presets"),
@@ -87,4 +104,12 @@ export function useWarmupScripts(id: string) {
 
 export function useAutomationHours() {
   return useQuery({ queryKey: editorKeys.automationHours, queryFn: editorApi.automationHours, staleTime: 60_000 });
+}
+
+export function useInstalledKernels() {
+  return useQuery({
+    queryKey: editorKeys.installedKernels,
+    queryFn: () => request<KernelChoicesOverview>("/api/kernel").catch(() => null),
+    staleTime: 30_000,
+  });
 }

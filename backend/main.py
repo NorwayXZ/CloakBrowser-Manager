@@ -1951,6 +1951,7 @@ def _visible_cloak_running() -> bool:
     return any(
         getattr(r, "browser_engine", "cloakbrowser") == "cloakbrowser"
         and not getattr(r, "headless", False)
+        and getattr(r, "uses_pro_seat", True)
         for r in browser_mgr.running.values()
     )
 
@@ -2807,13 +2808,14 @@ async def import_configuration(payload: dict = Body(...)):
 
 
 async def _preempt_headless_cloak_for_user(exclude_profile_id: str) -> None:
-    """Stop any background headless CloakBrowser session so a manual user launch gets the seat."""
+    """Stop any background headless Pro-seat CloakBrowser session so a manual user launch gets the seat."""
     headless_ids = [
         pid
         for pid, r in list(browser_mgr.running.items())
         if pid != exclude_profile_id
         and getattr(r, "browser_engine", "cloakbrowser") == "cloakbrowser"
         and getattr(r, "headless", False)
+        and getattr(r, "uses_pro_seat", True)
     ]
     if not headless_ids:
         return
@@ -2853,7 +2855,10 @@ async def launch_profile(
     if profile_id in browser_mgr.running:
         raise HTTPException(status_code=409, detail="Profile is already running")
     if browser_mgr._browser_engine(profile) == "cloakbrowser" and not bool(profile.get("headless", False)):
-        await _preempt_headless_cloak_for_user(profile_id)
+        bin_path, _, _ = browser_mgr._resolve_profile_kernel(profile)
+        target_uses_pro = ("-pro" in os.fspath(bin_path)) if bin_path is not None else True
+        if target_uses_pro:
+            await _preempt_headless_cloak_for_user(profile_id)
 
     try:
         preflight = browser_mgr.preflight(profile, req.launch_mode if req else "manual")
@@ -3415,11 +3420,13 @@ async def get_license_seat_status(force: bool = False):
         r for r in browser_mgr.running.values()
         if getattr(r, "browser_engine", "cloakbrowser") == "cloakbrowser"
         and not getattr(r, "headless", False)
+        and getattr(r, "uses_pro_seat", True)
     ]
     local_headless = [
         r for r in browser_mgr.running.values()
         if getattr(r, "browser_engine", "cloakbrowser") == "cloakbrowser"
         and getattr(r, "headless", False)
+        and getattr(r, "uses_pro_seat", True)
     ]
     local_running_count = len(local_visible)
     local_headless_count = len(local_headless)

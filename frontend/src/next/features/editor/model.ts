@@ -277,6 +277,7 @@ export function initialState(profile: Profile | null, hostOS?: HostOS | null): E
     browser_engine: profile.platform === "ios"
       ? (profile.browser_engine === "cloakbrowser" ? "cloakbrowser" : "webkit")
       : normalizeFormEngine(profile.browser_engine),
+    ...(profile.kernel_version ? { kernel_version: profile.kernel_version } : {}),
     device_profile: deviceProfile.id,
     fingerprint_seed: profile.fingerprint_seed,
     proxy: profile.proxy,
@@ -338,6 +339,22 @@ export function buildPayload(form: EditorForm, hostOS?: HostOS | null): EditorFo
 
 export function changeEngine(form: EditorForm, engine: EditableEngine, hostOS?: HostOS | null): EditorForm {
   return applyDeviceProfile({ ...form, browser_engine: engine }, selectedDevice(form, hostOS));
+}
+
+export function changeKernelVersion(form: EditorForm, nextVersion: string | null, isEdit = false): EditorForm {
+  const trimmed = (nextVersion ?? "").trim();
+  const next = { ...form };
+  if (!trimmed) {
+    if (isEdit) next.kernel_version = null;
+    else delete next.kernel_version;
+    return next;
+  }
+  next.kernel_version = trimmed;
+  const major = Number.parseInt(trimmed, 10);
+  if (Number.isFinite(major) && major > 0 && major < 151 && next.fingerprint_options?.portable_cookies) {
+    next.fingerprint_options = { ...next.fingerprint_options, portable_cookies: false };
+  }
+  return next;
 }
 
 function adaptOptionsForPlatform(form: EditorForm, nextPlatform: DevicePlatform): EditorForm["fingerprint_options"] {
