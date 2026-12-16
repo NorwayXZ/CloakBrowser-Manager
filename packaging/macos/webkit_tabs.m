@@ -1,24 +1,34 @@
-// Native macOS AppKit compact icon tab bar, page zoom, and zero-leak monitor
-// display scaling for Playwright WebKit ("Playwright.app").
+// Native macOS AppKit compact icon tab bar, page zoom, zero-leak monitor
+// display scaling, and XPC-level locale / CoreText font / Worker stealth hooks
+// for Playwright WebKit ("Playwright.app" + Networking / WebContent / GPU XPC).
 //
-// Injected only into the UIProcess of headed WebKit iPhone launches via a local
-// wrapper script (DYLD_INSERT_LIBRARIES is cleared immediately in the constructor
-// so WebContent / Networking / GPU XPC subprocesses never load this library).
-//
+// In UIProcess ("Playwright", headed launches only):
 // Replaces the "Playwright: ..." window title in NSTitlebarView with:
 //   [Profile Badge]  [Logo Tab 1] [Logo Tab 2] ...  [+]   [125%]
 // Stacks all BrowserWindowController windows into one synchronized single-window
-// deck, supports Cmd + Scroll / Pinch / Cmd+/- page magnification, and scales
-// the entire phone window on the Mac monitor via AppKit superview bounds scaling
-// while keeping WKWebView's logical frame locked to exact iPhone dimensions
-// (e.g. 393x852) so websites see zero viewport/screen discrepancy.
+// deck, opens Cmd+T / [+] tabs natively via BrowserAppDelegate without touching
+// webpage JS pageWorld, supports Cmd + Scroll / Pinch / Cmd+/- page magnification,
+// and scales the entire phone window on the Mac monitor via AppKit superview
+// bounds scaling while keeping WKWebView's logical frame locked to exact iPhone
+// dimensions (e.g. 393x852).
+//
+// In XPC subprocesses (via __XPC_DYLD_INSERT_LIBRARIES, both headless & headed):
+// - Overrides AppleLanguages across CFPreferences / CFLocale / NSLocale so
+//   Networking.xpc emits coherent Safari Accept-Language on CORS OPTIONS & GET.
+// - Filters macOS-only desktop fonts at the CoreText layer in WebContent & GPU.
+// - Prepends idempotent iOS WorkerNavigator stealth bytes to Worker / SharedWorker /
+//   ServiceWorker script responses in WKNetworkSessionDelegate over real CoreTLS.
 
 #import <Cocoa/Cocoa.h>
+#import <CoreText/CoreText.h>
 #import <WebKit/WebKit.h>
 #import <math.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <stdlib.h>
+#include <string.h>
+
+extern CTFontDescriptorRef CTFontDescriptorCreateForCSSFamily(CFStringRef cssFamily, CFStringRef language);
 
 @interface NSObject (PlaywrightMiniBrowser)
 - (WKWebView *)webView;
@@ -1401,12 +1411,35 @@ static const void *kTabBarAssocKey = &kTabBarAssocKey;
 }
 
 - (void)openNewTab {
+    NSString *targetStr = (gStartURL && gStartURL.length > 0) ? gStartURL : @"about:blank";
+    id appDel = [NSApp delegate];
+    SEL nativeCreateSel = NSSelectorFromString(@"createNewPage:withURL:");
+    if (appDel && [appDel respondsToSelector:nativeCreateSel]) {
+        WKWebView *newWV = ((WKWebView *(*)(id, SEL, id, NSString *))objc_msgSend)(
+            appDel, nativeCreateSel, nil, @"about:blank"
+        );
+        if (newWV && ![targetStr isEqualToString:@"about:blank"]) {
+            NSURL *targetURL = [NSURL URLWithString:targetStr];
+            if (targetURL) {
+                // Allow Playwright's pageProxyCreated IPC (~5-15ms) to attach bootstrap
+                // stealth scripts, mobile viewport, and touch emulation before navigation.
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    [newWV loadRequest:[NSURLRequest requestWithURL:targetURL]];
+                });
+            }
+        }
+        return;
+    }
     WKWebView *wv = self.activeItem.webView;
     if (!wv) return;
-    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:@[gStartURL] options:0 error:nil];
-    NSString *jsonArr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-    NSString *js = [NSString stringWithFormat:@"void(window.open(%@[0], '_blank'))", jsonArr];
-    [wv evaluateJavaScript:js completionHandler:nil];
+    if (@available(macOS 11.0, *)) {
+        // Isolated defaultClientWorld fallback: webpage pageWorld window.open hooks never see gStartURL.
+        [wv callAsyncJavaScript:@"window.open(u, '_blank', 'noopener,noreferrer');"
+                      arguments:@{ @"u": targetStr }
+                        inFrame:nil
+                 inContentWorld:[WKContentWorld defaultClientWorld]
+              completionHandler:nil];
+    }
 }
 
 - (void)refreshAllBars {
@@ -1844,14 +1877,452 @@ static void InstallCloakWebKitTabs(void) {
     if (mCascade) gOrigCascadeTopLeft = method_setImplementation(mCascade, (IMP)Swizzled_cascadeTopLeftFromPoint);
 }
 
+// ── XPC Locale, CoreText macOS Font Filter & Native Worker Stealth Hooks ─────
+
+static NSArray<NSString *> *gOverrideAppleLanguages = nil;
+static NSString *gOverrideAppleLocale = nil;
+static BOOL gEnableIOSFontFilter = NO;
+static NSData *gWorkerPatchData = nil;
+static IMP gOrigNetDidReceiveResponse = NULL;
+static IMP gOrigNetDidReceiveData = NULL;
+static IMP gOrigNetDidComplete = NULL;
+static IMP gOrigNSLocalePreferredLanguages = NULL;
+static const void *kCloakTaskNeedsPatchKey = &kCloakTaskNeedsPatchKey;
+static const void *kCloakTaskPatchedKey = &kCloakTaskPatchedKey;
+
+static CFArrayRef Cloak_CFLocaleCopyPreferredLanguages(void) {
+    if (gOverrideAppleLanguages) {
+        return (__bridge_retained CFArrayRef)[gOverrideAppleLanguages copy];
+    }
+    return CFLocaleCopyPreferredLanguages();
+}
+
+static CFPropertyListRef Cloak_CFPreferencesCopyAppValue(CFStringRef key, CFStringRef appID) {
+    if (key) {
+        if (gOverrideAppleLanguages && CFStringCompare(key, CFSTR("AppleLanguages"), 0) == kCFCompareEqualTo) {
+            return (__bridge_retained CFPropertyListRef)[gOverrideAppleLanguages copy];
+        }
+        if (gOverrideAppleLocale && CFStringCompare(key, CFSTR("AppleLocale"), 0) == kCFCompareEqualTo) {
+            return (__bridge_retained CFPropertyListRef)[gOverrideAppleLocale copy];
+        }
+    }
+    return CFPreferencesCopyAppValue(key, appID);
+}
+
+static CFPropertyListRef Cloak_CFPreferencesCopyValue(CFStringRef key, CFStringRef appID, CFStringRef user, CFStringRef host) {
+    if (key) {
+        if (gOverrideAppleLanguages && CFStringCompare(key, CFSTR("AppleLanguages"), 0) == kCFCompareEqualTo) {
+            return (__bridge_retained CFPropertyListRef)[gOverrideAppleLanguages copy];
+        }
+        if (gOverrideAppleLocale && CFStringCompare(key, CFSTR("AppleLocale"), 0) == kCFCompareEqualTo) {
+            return (__bridge_retained CFPropertyListRef)[gOverrideAppleLocale copy];
+        }
+    }
+    return CFPreferencesCopyValue(key, appID, user, host);
+}
+
+static NSArray<NSString *> *Swizzled_NSLocale_preferredLanguages(id self, SEL _cmd) {
+    if (gOverrideAppleLanguages) {
+        return gOverrideAppleLanguages;
+    }
+    if (gOrigNSLocalePreferredLanguages) {
+        return ((NSArray<NSString *> *(*)(id, SEL))gOrigNSLocalePreferredLanguages)(self, _cmd);
+    }
+    return @[@"en-US"];
+}
+
+static BOOL CloakIsBlockedMacDesktopFontName(NSString *raw) {
+    if (!raw || raw.length == 0) return NO;
+    NSString *low = [[raw lowercaseString] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (low.length == 0) return NO;
+    NSMutableString *compact = [NSMutableString stringWithCapacity:low.length];
+    for (NSUInteger i = 0; i < low.length; i++) {
+        unichar c = [low characterAtIndex:i];
+        if (c != ' ' && c != '-' && c != '_' && c != '"' && c != '\'') {
+            [compact appendFormat:@"%C", c];
+        }
+    }
+    if (compact.length == 0) return NO;
+    static NSArray<NSString *> *kBlockedPrefixes = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        kBlockedPrefixes = @[
+            @"lucidagrande",
+            @"geneva",
+            @"monaco",
+            @"menlo",
+            @"sfmono",
+            @"applechancery",
+            @"andalemono",
+            @"comicsansms",
+            @"impact",
+            @"tahoma",
+            @"luminari",
+            @"phosphate",
+            @"herculanum",
+            @"skia",
+            @"krungthep",
+            @"silom",
+            @"ayuthaya",
+            @"sathu",
+            @"baghdad",
+            @"applegothic",
+            @"applemyungjo",
+            @"osaka",
+            @"ptmono",
+            @"ptsans",
+            @"stheiti",
+            @"songtisc",
+            @"stsong",
+            @"heitisc",
+            @"kaitisc",
+            @"stkaiti",
+            @"baolisc",
+            @"stbaoli",
+            @"xingkaisc",
+            @"stxingkai",
+            @"yuantisc",
+            @"styuanti",
+            @"applebraille",
+            @"pilgi",
+            @"gungseo",
+            @"headlinenew",
+            @"pcmyungjo",
+        ];
+    });
+    for (NSString *prefix in kBlockedPrefixes) {
+        if ([compact hasPrefix:prefix]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL CloakIsBlockedFontDescriptor(CTFontDescriptorRef desc) {
+    if (!desc) return NO;
+    CFStringRef attrs[3] = {
+        kCTFontFamilyNameAttribute,
+        kCTFontNameAttribute,
+        kCTFontDisplayNameAttribute,
+    };
+    for (int i = 0; i < 3; i++) {
+        CFTypeRef val = CTFontDescriptorCopyAttribute(desc, attrs[i]);
+        if (val) {
+            BOOL hit = (CFGetTypeID(val) == CFStringGetTypeID()) &&
+                       CloakIsBlockedMacDesktopFontName((__bridge NSString *)val);
+            CFRelease(val);
+            if (hit) return YES;
+        }
+    }
+    return NO;
+}
+
+static CTFontDescriptorRef Cloak_CTFontDescriptorCreateForCSSFamily(CFStringRef cssFamily, CFStringRef language) {
+    if (gEnableIOSFontFilter && cssFamily && CloakIsBlockedMacDesktopFontName((__bridge NSString *)cssFamily)) {
+        return NULL;
+    }
+    CTFontDescriptorRef res = CTFontDescriptorCreateForCSSFamily(cssFamily, language);
+    if (gEnableIOSFontFilter && res && CloakIsBlockedFontDescriptor(res)) {
+        CFRelease(res);
+        return NULL;
+    }
+    return res;
+}
+
+static CFArrayRef Cloak_CTFontDescriptorCreateMatchingFontDescriptors(CTFontDescriptorRef descriptor, CFSetRef mandatoryAttributes) {
+    if (gEnableIOSFontFilter && CloakIsBlockedFontDescriptor(descriptor)) {
+        return NULL;
+    }
+    CFArrayRef arr = CTFontDescriptorCreateMatchingFontDescriptors(descriptor, mandatoryAttributes);
+    if (!gEnableIOSFontFilter || !arr) return arr;
+    CFIndex count = CFArrayGetCount(arr);
+    if (count == 0) return arr;
+    NSMutableArray *kept = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
+    BOOL dropped = NO;
+    for (CFIndex i = 0; i < count; i++) {
+        CTFontDescriptorRef item = (CTFontDescriptorRef)CFArrayGetValueAtIndex(arr, i);
+        if (CloakIsBlockedFontDescriptor(item)) {
+            dropped = YES;
+        } else {
+            [kept addObject:(__bridge id)item];
+        }
+    }
+    if (!dropped) return arr;
+    CFRelease(arr);
+    if (kept.count == 0) return NULL;
+    return (__bridge_retained CFArrayRef)kept;
+}
+
+static CTFontDescriptorRef Cloak_CTFontDescriptorCreateMatchingFontDescriptor(CTFontDescriptorRef descriptor, CFSetRef mandatoryAttributes) {
+    if (gEnableIOSFontFilter && CloakIsBlockedFontDescriptor(descriptor)) {
+        return NULL;
+    }
+    CTFontDescriptorRef res = CTFontDescriptorCreateMatchingFontDescriptor(descriptor, mandatoryAttributes);
+    if (gEnableIOSFontFilter && res && CloakIsBlockedFontDescriptor(res)) {
+        CFRelease(res);
+        return NULL;
+    }
+    return res;
+}
+
+static CFArrayRef Cloak_CTFontManagerCopyAvailableFontFamilyNames(void) {
+    CFArrayRef arr = CTFontManagerCopyAvailableFontFamilyNames();
+    if (!gEnableIOSFontFilter || !arr) return arr;
+    NSArray *ns = (__bridge_transfer NSArray *)arr;
+    NSMutableArray *kept = [NSMutableArray arrayWithCapacity:ns.count];
+    for (id item in ns) {
+        if ([item isKindOfClass:[NSString class]] && CloakIsBlockedMacDesktopFontName((NSString *)item)) {
+            continue;
+        }
+        [kept addObject:item];
+    }
+    return (__bridge_retained CFArrayRef)kept;
+}
+
+static CFArrayRef Cloak_CTFontManagerCopyAvailablePostScriptNames(void) {
+    CFArrayRef arr = CTFontManagerCopyAvailablePostScriptNames();
+    if (!gEnableIOSFontFilter || !arr) return arr;
+    NSArray *ns = (__bridge_transfer NSArray *)arr;
+    NSMutableArray *kept = [NSMutableArray arrayWithCapacity:ns.count];
+    for (id item in ns) {
+        if ([item isKindOfClass:[NSString class]] && CloakIsBlockedMacDesktopFontName((NSString *)item)) {
+            continue;
+        }
+        [kept addObject:item];
+    }
+    return (__bridge_retained CFArrayRef)kept;
+}
+
+__attribute__((used, section("__DATA,__interpose")))
+static struct {
+    const void *replacement;
+    const void *original;
+} gCloakInterposeTable[] = {
+    { (const void *)Cloak_CFLocaleCopyPreferredLanguages, (const void *)CFLocaleCopyPreferredLanguages },
+    { (const void *)Cloak_CFPreferencesCopyAppValue, (const void *)CFPreferencesCopyAppValue },
+    { (const void *)Cloak_CFPreferencesCopyValue, (const void *)CFPreferencesCopyValue },
+    { (const void *)Cloak_CTFontDescriptorCreateForCSSFamily, (const void *)CTFontDescriptorCreateForCSSFamily },
+    { (const void *)Cloak_CTFontDescriptorCreateMatchingFontDescriptors, (const void *)CTFontDescriptorCreateMatchingFontDescriptors },
+    { (const void *)Cloak_CTFontDescriptorCreateMatchingFontDescriptor, (const void *)CTFontDescriptorCreateMatchingFontDescriptor },
+    { (const void *)Cloak_CTFontManagerCopyAvailableFontFamilyNames, (const void *)CTFontManagerCopyAvailableFontFamilyNames },
+    { (const void *)Cloak_CTFontManagerCopyAvailablePostScriptNames, (const void *)CTFontManagerCopyAvailablePostScriptNames },
+};
+
+static BOOL CloakIsWorkerScriptTask(NSURLRequest *req, NSURLResponse *resp) {
+    if (!req) return NO;
+    NSString *dest = [[req valueForHTTPHeaderField:@"Sec-Fetch-Dest"] lowercaseString] ?: @"";
+    NSString *sw = [[req valueForHTTPHeaderField:@"Service-Worker"] lowercaseString] ?: @"";
+    BOOL isWorker = [dest isEqualToString:@"worker"] ||
+                    [dest isEqualToString:@"sharedworker"] ||
+                    [dest isEqualToString:@"serviceworker"] ||
+                    [sw isEqualToString:@"script"];
+    if (!isWorker) return NO;
+    if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+        if ([(NSHTTPURLResponse *)resp statusCode] != 200) return NO;
+    }
+    NSString *mime = [[resp MIMEType] lowercaseString] ?: @"";
+    if (mime.length > 0 && !([mime containsString:@"javascript"] || [mime containsString:@"ecmascript"])) {
+        return NO;
+    }
+    return YES;
+}
+
+static NSData *CloakPrependWorkerPatchToChunk(NSData *chunk) {
+    if (!gWorkerPatchData || gWorkerPatchData.length == 0) return chunk;
+    if (!chunk || chunk.length == 0) return gWorkerPatchData;
+    const uint8_t *bytes = (const uint8_t *)chunk.bytes;
+    NSUInteger len = chunk.length;
+    NSUInteger offset = 0;
+    if (len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) {
+        offset = 3;
+    }
+    NSUInteger p = offset;
+    while (p < len && (bytes[p] == ' ' || bytes[p] == '\t' || bytes[p] == '\r' || bytes[p] == '\n')) {
+        p++;
+    }
+    if (p + 12 <= len && (bytes[p] == '\'' || bytes[p] == '"')) {
+        uint8_t quote = bytes[p];
+        if (memcmp(bytes + p + 1, "use strict", 10) == 0 && bytes[p + 11] == quote) {
+            NSUInteger end = p + 12;
+            while (end < len && (bytes[end] == ' ' || bytes[end] == '\t')) end++;
+            BOOL hasSemi = (end < len && bytes[end] == ';');
+            if (hasSemi) end++;
+            NSMutableData *out = [NSMutableData dataWithCapacity:len + gWorkerPatchData.length + 2];
+            [out appendBytes:bytes length:end];
+            if (!hasSemi) [out appendBytes:";" length:1];
+            [out appendData:gWorkerPatchData];
+            [out appendBytes:bytes + end length:len - end];
+            return out;
+        }
+    }
+    NSMutableData *out = [NSMutableData dataWithCapacity:len + gWorkerPatchData.length];
+    if (offset > 0) [out appendBytes:bytes length:offset];
+    [out appendData:gWorkerPatchData];
+    [out appendBytes:bytes + offset length:len - offset];
+    return out;
+}
+
+static void Swizzled_NetDidReceiveResponse(
+    id self,
+    SEL _cmd,
+    NSURLSession *session,
+    NSURLSessionDataTask *task,
+    NSURLResponse *response,
+    void (^completionHandler)(NSURLSessionResponseDisposition)
+) {
+    NSURLRequest *req = task.currentRequest ?: task.originalRequest;
+    if (gWorkerPatchData && CloakIsWorkerScriptTask(req, response)) {
+        objc_setAssociatedObject(task, kCloakTaskNeedsPatchKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+            NSHTTPURLResponse *httpResp = (NSHTTPURLResponse *)response;
+            NSMutableDictionary *hdrs = [NSMutableDictionary dictionaryWithDictionary:httpResp.allHeaderFields];
+            for (NSString *k in [hdrs allKeys]) {
+                if ([[k lowercaseString] isEqualToString:@"content-length"]) {
+                    [hdrs removeObjectForKey:k];
+                }
+            }
+            NSHTTPURLResponse *clean = [[NSHTTPURLResponse alloc] initWithURL:httpResp.URL
+                                                                   statusCode:httpResp.statusCode
+                                                                  HTTPVersion:@"HTTP/1.1"
+                                                                 headerFields:hdrs];
+            if (clean) response = clean;
+        }
+    }
+    ((void (*)(id, SEL, NSURLSession *, NSURLSessionDataTask *, NSURLResponse *, void (^)(NSURLSessionResponseDisposition)))gOrigNetDidReceiveResponse)(
+        self, _cmd, session, task, response, completionHandler
+    );
+}
+
+static void Swizzled_NetDidReceiveData(id self, SEL _cmd, NSURLSession *session, NSURLSessionDataTask *task, NSData *data) {
+    NSNumber *needs = objc_getAssociatedObject(task, kCloakTaskNeedsPatchKey);
+    NSNumber *done = objc_getAssociatedObject(task, kCloakTaskPatchedKey);
+    if ([needs boolValue] && ![done boolValue]) {
+        objc_setAssociatedObject(task, kCloakTaskPatchedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        data = CloakPrependWorkerPatchToChunk(data);
+    }
+    ((void (*)(id, SEL, NSURLSession *, NSURLSessionDataTask *, NSData *))gOrigNetDidReceiveData)(
+        self, _cmd, session, task, data
+    );
+}
+
+static void Swizzled_NetDidComplete(id self, SEL _cmd, NSURLSession *session, NSURLSessionTask *task, NSError *error) {
+    if (!error) {
+        NSNumber *needs = objc_getAssociatedObject(task, kCloakTaskNeedsPatchKey);
+        NSNumber *done = objc_getAssociatedObject(task, kCloakTaskPatchedKey);
+        if ([needs boolValue] && ![done boolValue] && [task isKindOfClass:[NSURLSessionDataTask class]] && gOrigNetDidReceiveData && gWorkerPatchData) {
+            objc_setAssociatedObject(task, kCloakTaskPatchedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            ((void (*)(id, SEL, NSURLSession *, NSURLSessionDataTask *, NSData *))gOrigNetDidReceiveData)(
+                self, @selector(URLSession:dataTask:didReceiveData:), session, (NSURLSessionDataTask *)task, gWorkerPatchData
+            );
+        }
+    }
+    ((void (*)(id, SEL, NSURLSession *, NSURLSessionTask *, NSError *))gOrigNetDidComplete)(
+        self, _cmd, session, task, error
+    );
+}
+
+static void InstallCloakLocaleOverrideFromEnv(void) {
+    const char *langsEnv = getenv("CLOAK_APPLE_LANGUAGES");
+    if (!langsEnv || !langsEnv[0]) return;
+    NSString *raw = [NSString stringWithUTF8String:langsEnv];
+    if (!raw || raw.length == 0) return;
+    NSMutableArray<NSString *> *clean = [NSMutableArray array];
+    for (NSString *part in [raw componentsSeparatedByString:@","]) {
+        NSString *trimmed = [part stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (trimmed.length > 0) {
+            [clean addObject:trimmed];
+        }
+    }
+    if (clean.count == 0) return;
+    gOverrideAppleLanguages = [clean copy];
+    NSString *primary = [clean.firstObject stringByReplacingOccurrencesOfString:@"-" withString:@"_"];
+    if (primary.length > 0) {
+        gOverrideAppleLocale = primary;
+    }
+
+    NSMutableDictionary *argDomain = [NSMutableDictionary dictionaryWithDictionary:
+        [[NSUserDefaults standardUserDefaults] volatileDomainForName:NSArgumentDomain] ?: @{}];
+    argDomain[@"AppleLanguages"] = gOverrideAppleLanguages;
+    if (gOverrideAppleLocale) {
+        argDomain[@"AppleLocale"] = gOverrideAppleLocale;
+    }
+    [[NSUserDefaults standardUserDefaults] setVolatileDomain:argDomain forName:NSArgumentDomain];
+
+    Method mPref = class_getClassMethod([NSLocale class], @selector(preferredLanguages));
+    if (mPref) {
+        gOrigNSLocalePreferredLanguages = method_setImplementation(mPref, (IMP)Swizzled_NSLocale_preferredLanguages);
+    }
+}
+
+static void InstallCloakNetworkWorkerHookFromEnv(void) {
+    NSData *patchBytes = nil;
+    const char *patchB64 = getenv("CLOAK_WORKER_PATCH_B64");
+    if (patchB64 && patchB64[0]) {
+        NSString *b64Str = [NSString stringWithUTF8String:patchB64];
+        if (b64Str && b64Str.length > 0) {
+            patchBytes = [[NSData alloc] initWithBase64EncodedString:b64Str
+                                                             options:NSDataBase64DecodingIgnoreUnknownCharacters];
+        }
+    }
+    if (!patchBytes || patchBytes.length == 0) {
+        const char *patchPath = getenv("CLOAK_WORKER_PATCH_FILE");
+        if (patchPath && patchPath[0]) {
+            NSString *pathStr = [NSString stringWithUTF8String:patchPath];
+            if (pathStr && pathStr.length > 0) {
+                patchBytes = [NSData dataWithContentsOfFile:pathStr];
+            }
+        }
+    }
+    if (!patchBytes || patchBytes.length == 0) return;
+    Class cls = objc_getClass("WKNetworkSessionDelegate");
+    if (!cls) return;
+    gWorkerPatchData = patchBytes;
+
+    Method mResp = class_getInstanceMethod(cls, @selector(URLSession:dataTask:didReceiveResponse:completionHandler:));
+    if (mResp) gOrigNetDidReceiveResponse = method_setImplementation(mResp, (IMP)Swizzled_NetDidReceiveResponse);
+
+    Method mData = class_getInstanceMethod(cls, @selector(URLSession:dataTask:didReceiveData:));
+    if (mData) gOrigNetDidReceiveData = method_setImplementation(mData, (IMP)Swizzled_NetDidReceiveData);
+
+    Method mDone = class_getInstanceMethod(cls, @selector(URLSession:task:didCompleteWithError:));
+    if (mDone) gOrigNetDidComplete = method_setImplementation(mDone, (IMP)Swizzled_NetDidComplete);
+}
+
 __attribute__((constructor))
 static void CloakWebKitTabsEntry(void) {
-    // Strip DYLD_INSERT_LIBRARIES immediately so WebContent / Networking / GPU XPC children never load us.
+    // Strip direct DYLD_INSERT_LIBRARIES so non-XPC helper spawns never inherit us;
+    // keep __XPC_DYLD_INSERT_LIBRARIES inside Playwright UIProcess so launchd injects
+    // WebContent / Networking / GPU XPC children, and clear both inside XPC children.
     unsetenv("DYLD_INSERT_LIBRARIES");
 
     @autoreleasepool {
-        NSString *procName = [[NSProcessInfo processInfo] processName];
-        if (![procName isEqualToString:@"Playwright"]) return;
+        NSString *procName = [[NSProcessInfo processInfo] processName] ?: @"";
+        BOOL isUIProcess = [procName isEqualToString:@"Playwright"];
+        BOOL isWebContentOrGPU = [procName containsString:@"WebContent"] || [procName containsString:@"GPU"];
+        BOOL isNetworking = [procName containsString:@"Networking"];
+
+        if (!isUIProcess) {
+            unsetenv("__XPC_DYLD_INSERT_LIBRARIES");
+        }
+
+        if (isUIProcess || isWebContentOrGPU || isNetworking) {
+            InstallCloakLocaleOverrideFromEnv();
+        }
+        if (isWebContentOrGPU) {
+            const char *fontEnv = getenv("CLOAK_IOS_FONT_FILTER");
+            if (!fontEnv || strcmp(fontEnv, "0") != 0) {
+                gEnableIOSFontFilter = YES;
+            }
+        }
+        if (isNetworking) {
+            InstallCloakNetworkWorkerHookFromEnv();
+        }
+
+        if (!isUIProcess) return;
+        const char *headedEnv = getenv("CLOAK_HEADED_TABS");
+        if (headedEnv && strcmp(headedEnv, "0") == 0) {
+            return;
+        }
 
         const char *envName = getenv("CLOAK_PROFILE_NAME");
         if (envName && envName[0]) {
