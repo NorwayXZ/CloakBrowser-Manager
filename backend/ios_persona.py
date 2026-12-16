@@ -15,6 +15,7 @@ import asyncio
 import base64
 import json
 import logging
+import platform
 import re
 import secrets
 from contextlib import suppress
@@ -33,13 +34,22 @@ GPU_VENDOR = "Apple Inc."
 GPU_RENDERER = "Apple GPU"
 HARDWARE_CONCURRENCY = 6
 
-# Safari freezes the OS part of its user agent; this is a real shipped string.
-IOS_VERSION = "18_6"
-SAFARI_VERSION = "18.6"
+# Safari freezes the OS part of its user agent; align Version/ with macOS 26 CoreTLS + WebKit 27.2.
+IOS_VERSION = "18_7"
+SAFARI_VERSION = "26.3"
 USER_AGENT = (
     f"Mozilla/5.0 (iPhone; CPU iPhone OS {IOS_VERSION} like Mac OS X) AppleWebKit/605.1.15 "
     f"(KHTML, like Gecko) Version/{SAFARI_VERSION} Mobile/15E148 Safari/604.1"
 )
+USER_AGENT_IOS_18 = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/18.6 Mobile/15E148 Safari/604.1"
+)
+LEGACY_DEFAULT_USER_AGENTS: frozenset[str] = frozenset({
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+    USER_AGENT_IOS_18,
+})
 
 # id -> (name, CSS width, CSS height, device pixel ratio). Sizes are the portrait
 # viewport Safari reports in screen.width/height. Keep in step with
@@ -72,6 +82,31 @@ def pixel_ratio(profile: dict[str, Any]) -> int:
     return 3
 
 
+def _detect_host_macos_major() -> int | None:
+    raw = (platform.mac_ver()[0] or "").strip()
+    match = re.match(r"(\d+)", raw)
+    return int(match.group(1)) if match else None
+
+
+def effective_user_agent(
+    profile: dict[str, Any],
+    *,
+    host_macos_major: int | None = None,
+) -> str:
+    """Resolve the profile's custom UA, or upgrade stock defaults to match the host OS/WebKit."""
+    raw_ua = profile.get("user_agent")
+    if (
+        isinstance(raw_ua, str)
+        and raw_ua.strip()
+        and raw_ua.strip() not in {USER_AGENT, *LEGACY_DEFAULT_USER_AGENTS}
+    ):
+        return raw_ua
+    major = _detect_host_macos_major() if host_macos_major is None else host_macos_major
+    if major is not None and major < 26:
+        return USER_AGENT_IOS_18
+    return USER_AGENT
+
+
 def with_defaults(profile: dict[str, Any]) -> dict[str, Any]:
     """The profile with the iPhone-only fields filled in where it left them empty.
 
@@ -81,7 +116,7 @@ def with_defaults(profile: dict[str, Any]) -> dict[str, Any]:
     filled = dict(profile)
     if not filled.get("screen_width") or not filled.get("screen_height") or filled.get("screen_width", 0) > 500:
         filled["screen_width"], filled["screen_height"] = preset[1], preset[2]
-    filled["user_agent"] = filled.get("user_agent") or USER_AGENT
+    filled["user_agent"] = effective_user_agent(filled)
     filled["hardware_concurrency"] = filled.get("hardware_concurrency") or HARDWARE_CONCURRENCY
     filled["device_memory"] = None
     filled["gpu_vendor"] = filled.get("gpu_vendor") or GPU_VENDOR
@@ -375,7 +410,7 @@ async def apply_emulation(context: Any, profile: dict[str, Any]) -> None:
     width = int(profile["screen_width"])
     height = int(profile["screen_height"])
     ratio = pixel_ratio(profile)
-    user_agent = str(profile.get("user_agent") or USER_AGENT)
+    user_agent = effective_user_agent(profile)
     sessions: list[Any] = []
     try:
         context._ios_cdp_sessions = sessions

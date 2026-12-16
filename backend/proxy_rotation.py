@@ -8,9 +8,11 @@ import ipaddress
 import json
 import socket
 import ssl
+import sys
 import time
 import threading
 import uuid
+from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import certifi
@@ -21,6 +23,7 @@ VERIFY_SECONDS = 45
 POLL_SECONDS = 3
 REFRESH_TIMEOUT_SECONDS = 30
 TASKS: set[asyncio.Task] = set()
+BROWSER_MANAGER: Any = None
 
 _GEO_KEYS = (
     "ip",
@@ -48,14 +51,54 @@ def _extract_geo(response: object) -> dict | None:
     return geo
 
 
+def _resolve_browser_manager() -> Any:
+    if BROWSER_MANAGER is not None:
+        return BROWSER_MANAGER
+    main_mod = sys.modules.get("backend.main")
+    return getattr(main_mod, "browser_mgr", None) if main_mod is not None else None
+
+
+def _drop_running_proxy_connections(
+    affected_ids: list[str],
+    same_route_ids: set[str],
+    after_geo: dict | None,
+) -> int:
+    """Drop pooled sockets on running profiles using the rotated proxy so tabs exit on the new IP."""
+    mgr = _resolve_browser_manager()
+    running_map = getattr(mgr, "running", None)
+    if not isinstance(running_map, dict):
+        return 0
+    dropped = 0
+    fresh_geo = (
+        {**after_geo, "connection_mode": "proxy"}
+        if after_geo and after_geo.get("ip")
+        else None
+    )
+    for pid in affected_ids:
+        running = running_map.get(pid)
+        if running is None:
+            continue
+        switch = getattr(running, "proxy_switch", None)
+        if switch is not None and callable(getattr(switch, "drop_connections", None)):
+            try:
+                switch.drop_connections()
+                dropped += 1
+            except Exception:
+                pass
+        if fresh_geo is not None and pid in same_route_ids and hasattr(running, "proxy_geo"):
+            running.proxy_geo = fresh_geo
+    return dropped
+
+
 def _sync_verified_geo(affected_ids: list[str], verified_route: dict, after_geo: dict | None) -> None:
-    """Persist fresh exit GeoIP onto profiles sharing the verified route; clear stale GeoIP on others."""
+    """Persist fresh exit GeoIP onto profiles sharing the verified route; drop pooled sockets on running profiles."""
     geo_payload = (
         json.dumps({**after_geo, "connection_mode": "proxy"}, ensure_ascii=False)
         if after_geo and after_geo.get("ip")
         else None
     )
     now = db._now()
+    same_route_ids: set[str] = set()
     with db.get_db() as conn:
         for affected in affected_ids:
             row = conn.execute(
@@ -67,11 +110,14 @@ def _sync_verified_geo(affected_ids: list[str], verified_route: dict, after_geo:
                 and (row["proxy_connection_mode"] or "direct") == (verified_route.get("proxy_connection_mode") or "direct")
                 and (row["relay_id"] or None) == (verified_route.get("relay_id") or None)
             )
+            if same_route:
+                same_route_ids.add(affected)
             conn.execute(
                 "UPDATE profiles SET proxy_geo_json=?, updated_at=? WHERE id=?",
                 (geo_payload if same_route else None, now, affected),
             )
         conn.commit()
+    _drop_running_proxy_connections(affected_ids, same_route_ids, after_geo)
 
 
 class RotationError(ValueError):

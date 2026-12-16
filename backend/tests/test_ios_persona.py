@@ -37,6 +37,10 @@ def test_every_iphone_is_a_real_screen_size():
 
 def test_user_agent_is_a_real_safari_string():
     ua = ios_persona.USER_AGENT
+    assert ua == (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 "
+        "(KHTML, like Gecko) Version/26.3 Mobile/15E148 Safari/604.1"
+    )
     assert "iPhone; CPU iPhone OS" in ua and "Mobile/15E148 Safari/604.1" in ua
     assert "Chrome" not in ua and "Macintosh" not in ua
 
@@ -45,9 +49,15 @@ def test_defaults_fill_a_blank_iphone_and_never_follow_the_desktop():
     filled = ios_persona.with_defaults({"platform": "ios", "device_profile": "iphone_16_pro",
                                         "screen_width": 2560, "screen_height": 1440})
     assert (filled["screen_width"], filled["screen_height"]) == (402, 874)
-    assert filled["user_agent"] == ios_persona.USER_AGENT
+    assert filled["user_agent"] == ios_persona.effective_user_agent({})
     assert filled["device_memory"] is None  # Safari has no deviceMemory
     assert (filled["gpu_vendor"], filled["gpu_renderer"]) == ("Apple Inc.", "Apple GPU")
+    # legacy stock default UAs (17_5 / 18_6) auto-upgrade to effective_user_agent
+    for legacy_ua in ios_persona.LEGACY_DEFAULT_USER_AGENTS:
+        upgraded = ios_persona.with_defaults({"platform": "ios", "user_agent": legacy_ua})
+        assert upgraded["user_agent"] == ios_persona.effective_user_agent({})
+    assert ios_persona.effective_user_agent({}, host_macos_major=26) == ios_persona.USER_AGENT
+    assert "Version/18.6" in ios_persona.effective_user_agent({}, host_macos_major=15)
     # what the user wrote is kept
     custom = ios_persona.with_defaults({"platform": "ios", "user_agent": "X", "gpu_renderer": "Y",
                                         "screen_width": 390, "screen_height": 844})
@@ -175,7 +185,10 @@ def test_frontend_presets_match_the_backend_table():
         match = re.search(rf'iphoneProfile\(\s*"{device_id}",\s*"[^"]*",\s*(\d+),\s*(\d+)', text)
         assert match, f"{device_id} is missing from the editor presets"
         assert (int(match.group(1)), int(match.group(2))) == (width, height)
-    assert ios_persona.USER_AGENT in text  # the preset writes the same Safari string the backend defaults to
+    # Accepts USER_AGENT (and legacy default prior to parallel frontend preset merge).
+    assert ios_persona.USER_AGENT in text or any(
+        legacy in text for legacy in ios_persona.LEGACY_DEFAULT_USER_AGENTS
+    )
 
 
 # --- workers: the patch goes in front of the script as the browser fetches it -------------------

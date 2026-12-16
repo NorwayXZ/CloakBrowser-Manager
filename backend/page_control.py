@@ -856,6 +856,8 @@ class PageController:
     async def scroll(
         self, context: Any, profile_id: str, direction: str = "down", amount: int = SCROLL_DEFAULT_PX
     ) -> dict[str, Any]:
+        from .behavior import scroll_wheel_or_mobile
+
         deltas = {"down": (0, 1), "up": (0, -1), "right": (1, 0), "left": (-1, 0)}
         if direction not in deltas:
             raise PageControlError("invalid_argument", "direction 只能是 up/down/left/right。")
@@ -864,7 +866,7 @@ class PageController:
         self._raise_if_dialog(page)
         dx, dy = deltas[direction]
         try:
-            await page.mouse.wheel(dx * amount, dy * amount)
+            await scroll_wheel_or_mobile(page, dx * amount, dy * amount)
         except (PlaywrightError, PlaywrightTimeout) as exc:
             raise self._wrap(exc, "滚动") from exc
         return await self._page_info(context, page)

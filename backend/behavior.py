@@ -258,6 +258,53 @@ def plan_scroll(
 
 SleepFn = Callable[[float], Awaitable[None]]
 
+_MOBILE_SCROLL_JS = """
+async ([dx, dy]) => {
+  const steps = Math.max(2, Math.min(8, Math.ceil(Math.hypot(dx, dy) / 60)));
+  let sentX = 0;
+  let sentY = 0;
+  for (let i = 1; i <= steps; i += 1) {
+    const t = i / steps;
+    const eased = t * t * (3 - 2 * t);
+    const nextX = i === steps ? dx : Math.round(dx * eased);
+    const nextY = i === steps ? dy : Math.round(dy * eased);
+    window.scrollBy(nextX - sentX, nextY - sentY);
+    sentX = nextX;
+    sentY = nextY;
+    if (i < steps) {
+      await new Promise((resolve) => setTimeout(resolve, 12));
+    }
+  }
+}
+"""
+
+
+def _is_unsupported_mobile_wheel_error(exc: BaseException) -> bool:
+    return "mouse wheel is not supported" in str(exc).lower()
+
+
+async def scroll_wheel_or_mobile(
+    page: Any,
+    dx: float,
+    dy: float,
+    *,
+    sleep: SleepFn = asyncio.sleep,
+) -> None:
+    """Scroll via ``page.mouse.wheel`` on desktop, or eased multi-step scroll on mobile WebKit."""
+    if getattr(page, "_cloak_mobile_wheel_unsupported", None) is not True:
+        try:
+            await page.mouse.wheel(dx, dy)
+            return
+        except Exception as exc:
+            if not _is_unsupported_mobile_wheel_error(exc):
+                raise
+            try:
+                page._cloak_mobile_wheel_unsupported = True
+            except Exception:
+                pass
+    await page.evaluate(_MOBILE_SCROLL_JS, [float(dx), float(dy)])
+    await sleep(0.02)
+
 
 class HumanSession:
     """Drives one Playwright Page with a per-profile human personality."""
@@ -345,7 +392,7 @@ class HumanSession:
 
     async def scroll(self, delta_y: float) -> None:
         for chunk, delay in plan_scroll(self.rng, delta_y, self.personality):
-            await self.page.mouse.wheel(0, chunk)
+            await scroll_wheel_or_mobile(self.page, 0, chunk, sleep=self._sleep)
             if delay > 0:
                 await self._sleep(delay)
 
@@ -375,7 +422,7 @@ class HumanSession:
                 await self.page.mouse.move(max(0.0, nx), max(0.0, ny))
                 self._pos = (max(0.0, nx), max(0.0, ny))
             elif roll < 0.58:
-                await self.page.mouse.wheel(0, self.rng.randint(15, 70))
+                await scroll_wheel_or_mobile(self.page, 0, self.rng.randint(15, 70), sleep=self._sleep)
 
     async def read_page(self, seconds: float | None = None) -> None:
         """Dwell on a freshly loaded page, glancing down and back up."""

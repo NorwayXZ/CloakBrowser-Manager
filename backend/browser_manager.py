@@ -40,7 +40,11 @@ from .fingerprint_options import (
     webrtc_ip_arg,
 )
 from . import chrome_versions, ios_persona, seed_device, webkit_ios
-from .google_isolation import has_persistent_cookies_on_disk, inspect_google_cookies
+from .google_isolation import (
+    has_persistent_cookies_on_disk,
+    has_webkit_persistent_cookies_on_disk,
+    inspect_google_cookies,
+)
 from .host_display import primary_screen_size, primary_visible_frame
 from .linkability import parse_proxy_endpoint
 from .fingerprint_report import DEFAULT_NETWORK_PROBE_URL, analyze_fingerprint, run_fingerprint_probe
@@ -594,6 +598,37 @@ def _cookies_for_playwright(raw: str | None) -> list[dict[str, Any]]:
 
         result.append(entry)
     return result
+
+
+def _playwright_cookie_key(cookie: dict[str, Any]) -> tuple[str, str, str]:
+    name = str(cookie.get("name") or "")
+    url = str(cookie.get("url") or "")
+    if url:
+        parsed = urlparse(url)
+        return (name, f"url:{(parsed.hostname or '').lower()}", parsed.path or "/")
+    return (
+        name,
+        f"dom:{str(cookie.get('domain') or '').lower()}",
+        str(cookie.get("path") or "/"),
+    )
+
+
+def _merge_playwright_cookies(
+    primary: list[dict[str, Any]],
+    fallback: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if not fallback:
+        return list(primary)
+    if not primary:
+        return list(fallback)
+    seen = {_playwright_cookie_key(c) for c in primary}
+    merged = list(primary)
+    for cookie in fallback:
+        key = _playwright_cookie_key(cookie)
+        if key not in seen:
+            seen.add(key)
+            merged.append(cookie)
+    return merged
 
 
 COOKIE_IMPORTER_WORKER_JS = r"""
@@ -1765,8 +1800,21 @@ async def _open_native_start_page(
 ) -> None:
     """Open startup pages only when no real tab was restored."""
     try:
+        if (
+            getattr(context, "_cloak_restored_session", None) is True
+            or getattr(context, "_cloak_restoring_session", None) is True
+            or (
+                isinstance(getattr(context, "_cloak_restore_tasks", None), (list, tuple, set))
+                and bool(context._cloak_restore_tasks)
+            )
+        ):
+            return
         pages = list(getattr(context, "pages", []) or [])
-        if any(str(getattr(page, "url", "") or "") not in BLANK_PAGE_URLS for page in pages):
+        if any(
+            str(getattr(page, "url", "") or "") not in BLANK_PAGE_URLS
+            or (isinstance(getattr(page, "_cloak_target_url", None), str) and bool(page._cloak_target_url))
+            for page in pages
+        ):
             return
         urls = startup_urls or [native_start_page_url(profile_id)]
         first_page = pages[0] if pages else await context.new_page()
@@ -2949,7 +2997,10 @@ class BrowserManager:
                 issues.append({
                     "severity": "warning",
                     "code": "ios_look_only",
-                    "message": "当前选的是 Chromium 外观版：只改外观，底层引擎仍是 Chrome；过严风控建议把浏览器切换为「苹果原生 WebKit」。",
+                    "message": (
+                        "当前选的是 Chromium 仅外观模式：底层仍是 Chrome（V8/Blink/BoringSSL 易被风控识破，且占用 1 个防检测名额）；"
+                        "建议将浏览器切换为「Apple WebKit（苹果原生 Safari 真机引擎 · 不占名额）」。"
+                    ),
                 })
         elif host in {"macos", "windows"} and platform and platform != host:
             issues.append({
@@ -3220,6 +3271,8 @@ class BrowserManager:
         explicit clear or fresh reset where ``Default/Cookies`` has zero rows.
         """
         if has_persistent_cookies_on_disk(user_data_dir):
+            return True
+        if browser_engine == "webkit" and bool(profile.get("last_opened_at")):
             return True
         stored_kv = (profile.get("kernel_version") or "").strip()
         last_ver = (read_profile_last_version(user_data_dir) or "").strip()
@@ -3704,6 +3757,10 @@ class BrowserManager:
             manual_confirmed_open = False
             if browser_engine == "webkit":
                 profile_cookies = _cookies_for_playwright(profile.get("cookies_json"))
+                webkit_has_disk_cookies = has_webkit_persistent_cookies_on_disk(user_data_dir)
+                vault_cookies = _cookies_for_playwright(vault_raw) if vault_raw else []
+                if vault_cookies and not webkit_has_disk_cookies:
+                    profile_cookies = _merge_playwright_cookies(profile_cookies, vault_cookies)
                 try:
                     context = await webkit_ios.launch_webkit_ios_context(
                         profile=profile,
@@ -3726,6 +3783,15 @@ class BrowserManager:
                 except Exception as exc:
                     detail = str(exc).strip().splitlines()[0] if str(exc).strip() else type(exc).__name__
                     raise BrowserLaunchError(f"启动苹果 WebKit 浏览器失败：{detail}") from exc
+                if vault_cookies and webkit_has_disk_cookies and context is not None:
+                    try:
+                        live_c = await context.cookies()
+                        if isinstance(live_c, list) and not any(
+                            isinstance(c, dict) and float(c.get("expires") or -1) > 0 for c in live_c
+                        ):
+                            await context.add_cookies(vault_cookies)
+                    except Exception as exc:
+                        logger.debug("WebKit cookie vault restore skipped for %s: %s", profile_id, exc)
                 actual_webkit_locale = getattr(context, "_cloak_effective_locale", None)
                 if actual_webkit_locale and (
                     not resolved_locale
@@ -4351,7 +4417,7 @@ class BrowserManager:
                     running.profile_id,
                 )
                 effective_profile_closed = True
-        if not effective_profile_closed and running.context is not None:
+        if not profile_closed and running.context is not None:
             try:
                 raw_c = await running.context.cookies()
                 if isinstance(raw_c, list):
@@ -4902,39 +4968,40 @@ class BrowserManager:
         if not running:
             raise RuntimeError(f"Profile {profile_id} is not running")
 
-        expected_locale = running.effective_locale or profile.get("locale")
-        expected_timezone = running.effective_timezone or profile.get("timezone")
+        effective_profile = ios_persona.with_defaults(profile) if ios_persona.is_ios(profile) else profile
+        expected_locale = running.effective_locale or effective_profile.get("locale")
+        expected_timezone = running.effective_timezone or effective_profile.get("timezone")
         seed_derived_macos = (
             running.browser_engine == "cloakbrowser"
             and self.runtime.host_os == "macos"
-            and profile.get("platform") == "macos"
+            and effective_profile.get("platform") == "macos"
         )
         native_or_seed_derived = running.browser_engine == "system_chrome" or seed_derived_macos
         launched_width, launched_height = running.screen or (
-            profile.get("screen_width"),
-            profile.get("screen_height"),
+            effective_profile.get("screen_width"),
+            effective_profile.get("screen_height"),
         )
         expected_screen_width = None if running.browser_engine == "system_chrome" else launched_width
         expected_screen_height = None if running.browser_engine == "system_chrome" else launched_height
         expected_hardware_concurrency = (
-            None if native_or_seed_derived else profile.get("hardware_concurrency")
+            None if native_or_seed_derived else effective_profile.get("hardware_concurrency")
         )
         expected_device_memory = (
-            None if native_or_seed_derived else profile.get("device_memory")
+            None if native_or_seed_derived else effective_profile.get("device_memory")
         )
         analysis = analyze_fingerprint(
             raw,
             expected_locale=expected_locale,
             expected_timezone=expected_timezone,
-            expected_platform=profile.get("platform"),
+            expected_platform=effective_profile.get("platform"),
             expected_screen_width=expected_screen_width,
             expected_screen_height=expected_screen_height,
             expected_hardware_concurrency=expected_hardware_concurrency,
             expected_device_memory=expected_device_memory,
-            expected_gpu_vendor=None if native_or_seed_derived else profile.get("gpu_vendor"),
-            expected_gpu_renderer=None if native_or_seed_derived else profile.get("gpu_renderer"),
-            expected_user_agent=profile.get("user_agent"),
-            proxy_configured=bool(profile.get("proxy")),
+            expected_gpu_vendor=None if native_or_seed_derived else effective_profile.get("gpu_vendor"),
+            expected_gpu_renderer=None if native_or_seed_derived else effective_profile.get("gpu_renderer"),
+            expected_user_agent=effective_profile.get("user_agent"),
+            proxy_configured=bool(effective_profile.get("proxy")),
             expected_proxy_ip=(running.proxy_geo or {}).get("ip") if isinstance(running.proxy_geo, dict) else None,
         )
         main_values = raw.get("main") if isinstance(raw.get("main"), dict) else {}

@@ -9,7 +9,10 @@ from typing import Any
 
 
 PROBE_URL = "https://example.com/"
-FALLBACK_PROBE_URL = "data:text/html,<title>fingerprint-probe</title><body></body>"
+FALLBACK_PROBE_URL = (
+    "data:text/html,<meta name=viewport content='width=device-width,initial-scale=1'>"
+    "<title>fingerprint-probe</title><body></body>"
+)
 # Empty by default: the external network probe only runs when an operator
 # explicitly sets CLOAKBROWSER_NETWORK_PROBE_URL. This avoids silently
 # phoning home on every fingerprint scan.
@@ -83,6 +86,72 @@ async () => {
       return ctx.measureText('mmmmmmmmmmlli').width !== baselineWidth;
     });
     return { available, measurable: true };
+  };
+
+  const readMobileAuthenticity = () => {
+    const desktopBcExts = [
+      'EXT_texture_compression_bptc',
+      'EXT_texture_compression_rgtc',
+      'WEBGL_compressed_texture_s3tc',
+      'WEBGL_compressed_texture_s3tc_srgb',
+      'WEBGL_polygon_mode',
+    ];
+    let desktopBcWebgl = [];
+    try {
+      const glCanvas = document.createElement('canvas');
+      const gl = glCanvas.getContext('webgl2') || glCanvas.getContext('webgl');
+      if (gl) {
+        const supported = new Set(gl.getSupportedExtensions() || []);
+        desktopBcWebgl = desktopBcExts.filter((ext) => supported.has(ext) || Boolean(gl.getExtension(ext)));
+      }
+    } catch (_) {}
+
+    const macFontCandidates = ['Lucida Grande', 'Geneva', 'Monaco', 'Menlo', 'Apple Chancery', 'Tahoma'];
+    let macDesktopFonts = [];
+    try {
+      const fontCanvas = document.createElement('canvas');
+      const ctx = fontCanvas.getContext('2d');
+      if (ctx) {
+        const bases = ['monospace', 'sans-serif', 'serif'];
+        const sample = 'mmmmmmmmmmlliWW123@#';
+        const baseWidths = Object.fromEntries(bases.map((base) => {
+          ctx.font = `72px ${base}`;
+          return [base, ctx.measureText(sample).width];
+        }));
+        macDesktopFonts = macFontCandidates.filter((font) => {
+          ctx.font = `72px "${font}", monospace`;
+          const wMono = ctx.measureText(sample).width;
+          ctx.font = `72px "${font}", sans-serif`;
+          const wSans = ctx.measureText(sample).width;
+          ctx.font = `72px "${font}", serif`;
+          const wSerif = ctx.measureText(sample).width;
+          if (wMono !== wSans || wSans !== wSerif) return false;
+          if (wSans === baseWidths['sans-serif'] || wSerif === baseWidths.serif) return false;
+          if (wMono === baseWidths.monospace) {
+            return typeof document !== 'undefined' && document.fonts && typeof document.fonts.check === 'function'
+              ? Boolean(document.fonts.check(`16px "${font}"`))
+              : true;
+          }
+          return true;
+        });
+      }
+    } catch (_) {}
+
+    return {
+      hasForceTouch: Boolean('onwebkitmouseforcechanged' in window),
+      hasDisplayMedia: Boolean(
+        typeof navigator !== 'undefined'
+        && navigator.mediaDevices
+        && typeof navigator.mediaDevices.getDisplayMedia === 'function'
+      ),
+      touchCalloutCss: (
+        typeof CSS !== 'undefined' && typeof CSS.supports === 'function'
+          ? Boolean(CSS.supports('-webkit-touch-callout', 'none'))
+          : null
+      ),
+      desktopBcWebgl,
+      macDesktopFonts,
+    };
   };
 
   const readWebRtcCandidates = async () => {
@@ -243,6 +312,7 @@ async () => {
       },
       storage: await readStorage(),
       fonts: readFonts(),
+      mobile: readMobileAuthenticity(),
       network: {
         webrtcCandidates: await readWebRtcCandidates(),
         externalProbe: await readExternalProbe(),
@@ -383,6 +453,8 @@ async () => {
   };
 }
 """
+
+PROBE_SCRIPT = DIAGNOSTIC_SCRIPT
 
 
 def _locale_matches(actual: str | None, expected: str | None) -> bool:
@@ -762,6 +834,59 @@ def analyze_fingerprint(
                 expected=5,
                 actual=nav.get("maxTouchPoints"),
                 message="An iPhone reports 5 touch points",
+            )
+        mobile = main.get("mobile") if isinstance(main.get("mobile"), dict) else {}
+        if mobile.get("hasForceTouch") is True:
+            _add_issue(
+                issues,
+                severity="error",
+                signal="ios.force_touch",
+                scope="main",
+                expected=False,
+                actual=True,
+                message="iPhone 环境暴露了 macOS Force Touch 触控板事件（onwebkitmouseforcechanged）。",
+            )
+        if mobile.get("hasDisplayMedia") is True:
+            _add_issue(
+                issues,
+                severity="error",
+                signal="ios.display_media",
+                scope="main",
+                expected=False,
+                actual=True,
+                message="iPhone 环境暴露了桌面端屏幕共享接口 navigator.mediaDevices.getDisplayMedia。",
+            )
+        if mobile.get("touchCalloutCss") is False:
+            _add_issue(
+                issues,
+                severity="warning",
+                signal="ios.touch_callout_css",
+                scope="main",
+                expected=True,
+                actual=False,
+                message="CSS.supports('-webkit-touch-callout', 'none') 为 false，暴露了 macOS 桌面编译特征。",
+            )
+        desktop_bc_webgl = mobile.get("desktopBcWebgl")
+        if isinstance(desktop_bc_webgl, list) and desktop_bc_webgl:
+            _add_issue(
+                issues,
+                severity="warning",
+                signal="ios.desktop_webgl_extensions",
+                scope="main",
+                expected=[],
+                actual=desktop_bc_webgl,
+                message="WebGL 暴露了桌面端 BC/S3TC/Polygon 扩展：" + ", ".join(str(x) for x in desktop_bc_webgl),
+            )
+        mac_desktop_fonts = mobile.get("macDesktopFonts")
+        if isinstance(mac_desktop_fonts, list) and mac_desktop_fonts:
+            _add_issue(
+                issues,
+                severity="warning",
+                signal="ios.mac_desktop_fonts",
+                scope="main",
+                expected=[],
+                actual=mac_desktop_fonts,
+                message="检测到 macOS 桌面专属字体泄漏：" + ", ".join(str(x) for x in mac_desktop_fonts),
             )
     elif expected_platform == "windows":
         if "Windows NT" not in user_agent or platform not in ("Win32", "Win64"):
