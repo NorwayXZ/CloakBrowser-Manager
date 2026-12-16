@@ -535,6 +535,10 @@ describe("saving and leaving", () => {
     expect(within(deviceSelect).getByRole("option", { name: "真实 Mac 原生" })).toBeInTheDocument();
 
     fireEvent.click(radio("操作系统", "iOS（iPhone 手机）"));
+    const browserSelect = screen.getByLabelText("浏览器");
+    expect(within(browserSelect).getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "Apple WebKit（Safari 真机引擎 · 不占名额）",
+    ]);
     expect(within(deviceSelect).getByRole("option", { name: "iPhone 15" })).toBeInTheDocument();
     expect(within(deviceSelect).queryByRole("option", { name: "真实 Mac 原生" })).not.toBeInTheDocument();
     expect(screen.queryByLabelText("浏览器内存")).not.toBeInTheDocument();
@@ -547,6 +551,36 @@ describe("saving and leaving", () => {
     setName("My iPhone");
     const body = await create(fetchMock);
     expect(body).toMatchObject({ platform: "ios", device_profile: "iphone_15", browser_engine: "webkit", screen_width: 393, screen_height: 852 });
+    expect(body.user_agent).toContain("CPU iPhone OS 18_7");
+    expect(body.user_agent).toContain("Version/26.3");
+  });
+
+  it("warns on legacy Chromium iOS profiles and offers a one-click migration to Apple WebKit", async () => {
+    profiles = [
+      makeProfile({
+        ...EXISTING,
+        platform: "ios",
+        device_profile: "iphone_15",
+        browser_engine: "cloakbrowser",
+        screen_width: 393,
+        screen_height: 852,
+      }),
+    ];
+    const { fetchMock, container } = await openEditor("/profiles/profile-1/edit", "macos");
+    const browserSelect = screen.getByLabelText("浏览器") as HTMLSelectElement;
+    expect(browserSelect.value).toBe("cloakbrowser");
+    expect(within(browserSelect).getByRole("option", { name: "Chromium 仅外观（易穿帮且占名额，建议切回 Apple WebKit）" })).toBeInTheDocument();
+    expect(screen.getByText(/旧版 Chromium 仅外观模式风险提示/)).toBeInTheDocument();
+    await expectNoAxeViolations(container);
+
+    fireEvent.click(screen.getByRole("button", { name: "一键切回 Apple WebKit" }));
+    expect(browserSelect.value).toBe("webkit");
+    expect(within(browserSelect).queryByRole("option", { name: /Chromium 仅外观/ })).not.toBeInTheDocument();
+    expect(screen.queryByText(/旧版 Chromium 仅外观模式风险提示/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /^保存/ }));
+    await waitFor(() => expect(saved(fetchMock, "PUT")).toBeDefined());
+    expect(saved(fetchMock, "PUT").browser_engine).toBe("webkit");
   });
 
   it("lets a new CloakBrowser environment explicitly pick the 145 open-source unlimited-multi-open kernel", async () => {

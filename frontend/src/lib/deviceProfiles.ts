@@ -71,10 +71,9 @@ function appleProfile(
   };
 }
 
-// Safari's own string; backend/ios_persona.py carries the same one. The kernel
-// is Chromium, so an iPhone is a look (UA, screen, touch, Apple GPU), not Safari.
+// Safari's own string; backend/ios_persona.py carries the same one.
 const IPHONE_USER_AGENT =
-  "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.6 Mobile/15E148 Safari/604.1";
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.3 Mobile/15E148 Safari/604.1";
 
 function iphoneProfile(id: string, name: string, screenWidth: number, screenHeight: number): DeviceProfilePreset {
   return {

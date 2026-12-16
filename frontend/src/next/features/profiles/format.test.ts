@@ -3,12 +3,15 @@ import {
   ALL_GROUPS,
   countByGroup,
   duplicatePayload,
+  engineLabel,
   filterProfiles,
   lastState,
   launchFailureReason,
   locationText,
   proxyHost,
   proxyType,
+  screenText,
+  seatFreeInfo,
 } from "./format";
 import { makeProfile } from "./testing";
 
@@ -110,5 +113,26 @@ describe("duplicatePayload", () => {
 
   it("falls back to auto for an unknown engine", () => {
     expect(duplicatePayload(makeProfile({ browser_engine: "something" })).browser_engine).toBe("auto");
+  });
+});
+
+describe("iOS engine, seat-free and screen labels", () => {
+  it("labels auto/empty/webkit iOS profiles as Apple WebKit and seat-free, never 稳定原生", () => {
+    for (const engine of ["webkit", "auto", ""] as const) {
+      const profile = makeProfile({ platform: "ios", browser_engine: engine as never });
+      expect(engineLabel(profile)).toBe("Apple WebKit");
+      expect(seatFreeInfo(profile).free).toBe(true);
+    }
+    const legacyChromium = makeProfile({ platform: "ios", browser_engine: "cloakbrowser", kernel_version: "156.0.8078.47.1" });
+    expect(engineLabel(legacyChromium)).toBe("防检测浏览器");
+    expect(seatFreeInfo(legacyChromium).free).toBe(false);
+  });
+
+  it("displays effective iPhone screen dimensions instead of desktop defaults > 500px", () => {
+    const rawApiIos = makeProfile({ platform: "ios", browser_engine: "auto", device_profile: null, screen_width: 1920, screen_height: 1080 });
+    expect(screenText(rawApiIos)).toBe("393 × 852");
+
+    const explicitIphone = makeProfile({ platform: "ios", browser_engine: "webkit", device_profile: "iphone_16_pro", screen_width: 402, screen_height: 874 });
+    expect(screenText(explicitIphone)).toBe("402 × 874");
   });
 });

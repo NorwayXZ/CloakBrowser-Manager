@@ -104,10 +104,21 @@ export function isOpenSourceCloakKernel(version?: string | null): boolean {
   return Number.isFinite(major) && major > 0 && major < 150;
 }
 
+function isEffectiveWebkit(
+  profile: { browser_engine?: string | null; platform?: string | null },
+): boolean {
+  if (profile.browser_engine === "webkit") return true;
+  if (profile.platform === "ios") {
+    const engine = (profile.browser_engine ?? "").trim();
+    return engine !== "cloakbrowser";
+  }
+  return false;
+}
+
 export function seatFreeInfo(
-  profile: Pick<Profile, "browser_engine" | "kernel_version" | "platform">,
+  profile: Pick<Profile, "browser_engine" | "kernel_version"> & { platform?: string | null },
 ): { free: boolean; reason: string } {
-  if (profile.browser_engine === "webkit" || (profile.platform === "ios" && profile.browser_engine !== "cloakbrowser")) {
+  if (isEffectiveWebkit(profile)) {
     return {
       free: true,
       reason: "苹果原生 WebKit 内核：不占用 CloakBrowser 授权名额，可与其他窗口同时多开",
@@ -128,8 +139,10 @@ export function seatFreeInfo(
   return { free: false, reason: "" };
 }
 
-export function engineLabel(profile: Pick<Profile, "browser_engine" | "kernel_version">): string {
-  if (profile.browser_engine === "webkit") return "苹果 WebKit";
+export function engineLabel(
+  profile: Pick<Profile, "browser_engine" | "kernel_version"> & { platform?: string | null },
+): string {
+  if (isEffectiveWebkit(profile)) return "Apple WebKit";
   if (profile.browser_engine === "cloakbrowser") {
     if (isOpenSourceCloakKernel(profile.kernel_version)) {
       const major = Number.parseInt(profile.kernel_version!, 10);
@@ -287,6 +300,13 @@ export function deviceText(profile: Profile): string {
 
 /** A profile following the display launches with this computer's screen, not the size stored with it. */
 export function screenText(profile: Profile): string {
+  if (profile.platform === "ios") {
+    if (!profile.screen_width || !profile.screen_height || profile.screen_width > 500) {
+      const preset = DEVICE_PROFILES.find((item) => item.platform === "ios" && item.id === profile.device_profile);
+      return `${preset?.screen_width ?? 393} × ${preset?.screen_height ?? 852}`;
+    }
+    return `${profile.screen_width} × ${profile.screen_height}`;
+  }
   const followsDisplay = profile.browser_engine !== "system_chrome" && (profile.fingerprint_options?.screen ?? "real") === "real" && profile.platform === "macos";
   return followsDisplay ? "跟随电脑屏幕" : `${profile.screen_width} × ${profile.screen_height}`;
 }

@@ -1267,7 +1267,7 @@ describe("homepage inline name, exit proxy & IP rotation dashboard", () => {
     profiles = [
       makeProfile({ ...AMAZON, id: "pro-158", name: "主力 Pro 号", browser_engine: "cloakbrowser", kernel_version: "158.0.8127.36.1" }),
       makeProfile({ ...ETSY, id: "oss-145", name: "开源多开 145 号", browser_engine: "cloakbrowser", kernel_version: "145.0.7632.109.2" }),
-      makeProfile({ id: "ios-wk", name: "苹果手机 WebKit 号", browser_engine: "webkit", platform: "ios" }),
+      makeProfile({ id: "ios-wk", name: "苹果手机 WebKit 号", browser_engine: "auto", platform: "ios", device_profile: null, screen_width: 1920, screen_height: 1080 }),
       makeProfile({ id: "sys-ch", name: "系统 Chrome 辅助号", browser_engine: "system_chrome" }),
     ];
 
@@ -1275,6 +1275,9 @@ describe("homepage inline name, exit proxy & IP rotation dashboard", () => {
 
     expect(within(row("主力 Pro 号")).queryByText("不占名额")).not.toBeInTheDocument();
     expect(row("主力 Pro 号")).not.toHaveAttribute("data-seat-free");
+    expect(within(row("苹果手机 WebKit 号")).getByText("Apple WebKit")).toBeInTheDocument();
+    expect(within(row("苹果手机 WebKit 号")).queryByText("稳定原生")).not.toBeInTheDocument();
+    expect(within(row("苹果手机 WebKit 号")).getByText(/iPhone · 393 × 852/)).toBeInTheDocument();
 
     for (const freeName of ["开源多开 145 号", "苹果手机 WebKit 号", "系统 Chrome 辅助号"]) {
       const freeRow = row(freeName);

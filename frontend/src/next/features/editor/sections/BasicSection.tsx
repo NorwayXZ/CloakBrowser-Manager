@@ -28,9 +28,10 @@ export const BasicSection = forwardRef<HTMLInputElement, {
   seedDeviceLabel?: string | null;
 }>(function BasicSection({ editor, profileId, kernelVersion, hasBeenOpened = false, kernelChoices = null, groups, hostOS, nameError, onNameChange, seedDeviceLabel }, nameRef) {
   const { form, set } = editor;
-  const engine = normalizeFormEngine(form.browser_engine);
-  const platform = getDevicePlatformForHost(hostOS);
   const ios = form.platform === "ios";
+  const legacyIosChromium = ios && form.browser_engine === "cloakbrowser";
+  const engine = ios ? (legacyIosChromium ? "cloakbrowser" : "webkit") : normalizeFormEngine(form.browser_engine);
+  const platform = getDevicePlatformForHost(hostOS);
   const selectedPlatform = ios ? "ios" : platform;
   const presets = getDeviceProfilesForExactPlatform(selectedPlatform);
   const families = getDeviceProfileFamiliesForExactPlatform(selectedPlatform);
@@ -100,11 +101,11 @@ export const BasicSection = forwardRef<HTMLInputElement, {
           description={
             <Hint>
               {engine === "webkit"
-                ? "使用真正的苹果 WebKit（JavaScriptCore + Safari 渲染与网络栈），底层引擎、屏幕媒体查询、触摸和 Apple GPU 均与真 iPhone Safari 同源；首次启动若本机未缓存会自动下载。"
+                ? "使用真正的苹果 WebKit（JavaScriptCore + Safari 渲染与网络栈），底层引擎、屏幕媒体查询、触摸和 Apple GPU 均与真 iPhone Safari 同源，且不占用防检测浏览器授权名额；首次启动若本机未缓存会自动下载。"
                 : engine === "system_chrome"
                   ? "日常启动始终不打开外部 CDP。系统 Chrome 会使用语言参数和进程时区，但能否完整生效由本机 Chrome 决定，启动自检会如实报告。"
                   : ios
-                    ? "仅在 Chromium 内核上模拟 iPhone 外观，深度检测能识别出 Chrome 引擎；严风控平台建议选「苹果原生 WebKit」。"
+                    ? "当前旧配置使用 Chromium 内核模拟 iPhone 外观，深度检测能识别出 Chrome 引擎且占用授权名额；建议立即切回 Apple WebKit。"
                     : kernelVersion
                       ? `当前环境已固定绑定内核 ${kernelVersion}（新建环境跟最新内核，老环境始终保持原内核，保护已登录 Cookie 与指纹不变）。`
                       : "日常启动直接运行 CloakBrowser 二进制，不打开外部 CDP；首次打开后会自动固定当前内核版本，后续更新内核不会影响老环境。"}
@@ -113,10 +114,14 @@ export const BasicSection = forwardRef<HTMLInputElement, {
         >
           <Select value={engine} onChange={(event) => editor.changeEngine(event.target.value as "system_chrome" | "cloakbrowser" | "webkit")}>
             {ios ? (
-              <>
-                <option value="webkit">苹果原生 WebKit（真 Safari 内核 · 过严风控推荐）</option>
-                <option value="cloakbrowser">防检测浏览器（Chromium 内核 · 仅外观）</option>
-              </>
+              legacyIosChromium ? (
+                <>
+                  <option value="webkit">Apple WebKit（Safari 真机引擎 · 不占名额）</option>
+                  <option value="cloakbrowser">Chromium 仅外观（易穿帮且占名额，建议切回 Apple WebKit）</option>
+                </>
+              ) : (
+                <option value="webkit">Apple WebKit（Safari 真机引擎 · 不占名额）</option>
+              )
             ) : (
               <>
                 <option value="system_chrome">稳定原生（系统 Chrome）</option>
@@ -124,6 +129,19 @@ export const BasicSection = forwardRef<HTMLInputElement, {
               </>
             )}
           </Select>
+          {legacyIosChromium && (
+            <Banner
+              tone="warning"
+              title="旧版 Chromium 仅外观模式风险提示"
+              action={
+                <Button size="sm" variant="primary" onClick={() => editor.changeEngine("webkit")}>
+                  一键切回 Apple WebKit
+                </Button>
+              }
+            >
+              该 iPhone 环境当前仍使用 Chromium 内核模拟外观，会暴露 V8 / Blink / Chrome TLS 指纹且占用 1 个 Pro 授权名额；建议切回 Apple WebKit（Safari 真机引擎 · 不占名额）。
+            </Banner>
+          )}
         </FormField>
         {engine === "cloakbrowser" && !ios && (
           <KernelVersionPicker

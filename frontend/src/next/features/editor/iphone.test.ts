@@ -22,8 +22,9 @@ describe("iPhone presets", () => {
   it("look like the phone: Safari UA, Apple GPU, no deviceMemory, the phone's screen", () => {
     const phone = getDeviceProfile("iphone_16_pro");
     expect(phone).toMatchObject({ platform: "ios", family: "iPhone", screen_width: 402, screen_height: 874, device_memory: null });
-    expect(phone.user_agent).toContain("iPhone; CPU iPhone OS");
-    expect(phone.user_agent).not.toContain("Chrome");
+    expect(phone.user_agent).toBe(
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.3 Mobile/15E148 Safari/604.1",
+    );
     expect([phone.gpu_vendor, phone.gpu_renderer]).toEqual(["Apple Inc.", "Apple GPU"]);
   });
 
