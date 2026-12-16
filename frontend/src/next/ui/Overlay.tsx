@@ -68,7 +68,7 @@ export function Dialog({
 // ── Dropdown menu ───────────────────────────────────────────────────────────
 
 const menuContent =
-  "glass-strong z-50 min-w-44 rounded-md p-1.5 animate-[cbm-pop-in_140ms_cubic-bezier(0.22,1,0.36,1)]";
+  "glass-strong z-50 max-h-[min(75vh,26rem)] min-w-44 overflow-y-auto rounded-md p-1.5 animate-[cbm-pop-in_140ms_cubic-bezier(0.22,1,0.36,1)]";
 // No text colour here: callers pick exactly one (text-fg or text-danger), since
 // two competing colour utilities resolve by stylesheet order, not class order.
 const menuItem =

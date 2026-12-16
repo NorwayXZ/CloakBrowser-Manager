@@ -3,7 +3,7 @@ import { useState } from "react";
 import { cn } from "../../shared/lib/cn";
 import { Button, IconButton, Input, Skeleton, useConfirm, useToast } from "../../ui";
 import { useCreateGroup, useDeleteGroup } from "./api";
-import { ALL_GROUPS, UNGROUPED } from "./format";
+import { UNGROUPED } from "./format";
 import type { ProfileGroup } from "./types";
 
 /** Group filter plus group management (create / delete), as one row of chips above the list. */
@@ -11,14 +11,12 @@ export function GroupBar({
   groups,
   loading,
   counts,
-  total,
   value,
   onChange,
 }: {
   groups: ProfileGroup[];
   loading: boolean;
   counts: Map<string, number>;
-  total: number;
   value: string;
   onChange: (group: string) => void;
 }) {
@@ -53,7 +51,7 @@ export function GroupBar({
     if (!ok) return;
     try {
       await deleteGroup.mutateAsync(group.id);
-      if (value === group.name) onChange(ALL_GROUPS);
+      if (value === group.name) onChange(UNGROUPED);
       toast.show({ tone: "success", title: `已删除分组「${group.name}」` });
     } catch (error) {
       toast.show({ tone: "error", title: "分组没有删除", description: error instanceof Error ? error.message : String(error) });
@@ -91,7 +89,6 @@ export function GroupBar({
   return (
     <nav aria-label="分组" className="flex flex-wrap items-center gap-1.5">
       <ul className="flex flex-wrap items-center gap-1.5">
-        {item(ALL_GROUPS, "全部", total)}
         {item(UNGROUPED, UNGROUPED, counts.get(UNGROUPED) ?? 0)}
         {loading ? (
           <li className="flex gap-1.5">
@@ -99,7 +96,12 @@ export function GroupBar({
             <Skeleton className="h-7 w-16 rounded" />
           </li>
         ) : (
-          groups.filter((group) => group.name !== UNGROUPED).map((group) => item(group.name, group.name, counts.get(group.name) ?? 0, group))
+          <>
+            {groups.filter((group) => group.name !== UNGROUPED).map((group) => item(group.name, group.name, counts.get(group.name) ?? 0, group))}
+            {[...counts.keys()]
+              .filter((groupName) => groupName !== UNGROUPED && !groups.some((g) => g.name === groupName))
+              .map((groupName) => item(groupName, groupName, counts.get(groupName) ?? 0))}
+          </>
         )}
       </ul>
       {adding ? (

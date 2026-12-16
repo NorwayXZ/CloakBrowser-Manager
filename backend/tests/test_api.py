@@ -1033,3 +1033,24 @@ def test_proxy_test_reports_a_dead_proxy_without_waiting_for_lookups(app_client:
     assert response.status_code == 400
     assert response.json()["detail"].startswith("代理不可用：代理能连上，但 6 秒内没有转发请求")
     lookup.assert_not_awaited()
+
+
+def test_profile_group_move_and_clear_to_ungrouped(app_client: TestClient):
+    created = app_client.post("/api/profiles", json={"name": "Group Move"}).json()
+    pid = created["id"]
+    assert created["group_name"] == "未分组"
+
+    moved = app_client.put(f"/api/profiles/{pid}", json={"group_name": "AWS"}).json()
+    assert moved["group_name"] == "AWS"
+
+    # Unrelated updates must preserve existing group_name
+    noted = app_client.put(f"/api/profiles/{pid}", json={"notes": "keep aws"}).json()
+    assert noted["group_name"] == "AWS"
+    assert noted["notes"] == "keep aws"
+
+    # Clearing via empty string, whitespace, null, or "未分组" all normalize cleanly to "未分组"
+    for clear_val in ("", "   ", None, "未分组"):
+        app_client.put(f"/api/profiles/{pid}", json={"group_name": "AWS"})
+        cleared = app_client.put(f"/api/profiles/{pid}", json={"group_name": clear_val}).json()
+        assert cleared["group_name"] == "未分组"
+

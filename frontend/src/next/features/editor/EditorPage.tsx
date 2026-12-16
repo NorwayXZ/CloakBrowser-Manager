@@ -14,7 +14,7 @@ import { useInstalledKernels, useProxyPresets, type KernelChoicesOverview } from
 import { SECTIONS, type EditorState } from "./model";
 import { AdvancedSection } from "./sections/AdvancedSection";
 import { BasicSection } from "./sections/BasicSection";
-import { isNurseryProfile, seedDeviceLabel } from "../profiles/format";
+import { groupOf, isNurseryGroupName, isNurseryProfile, seedDeviceLabel, UNGROUPED } from "../profiles/format";
 import { FingerprintSection, MoreFingerprintSection } from "./sections/FingerprintSections";
 import { ProxySection } from "./sections/ProxySection";
 import { SummaryPanel } from "./SummaryPanel";
@@ -49,7 +49,15 @@ export function EditorPage({
   if (mode === "edit" && !profile) {
     return <EmptyState title="没有这个环境" description="它可能已经被删除，或者移到了回收站。" action={<Button onClick={() => navigate(returnTo)}>回到列表</Button>} />;
   }
-  const backTo = returnTo !== "/profiles" ? returnTo : profile && isNurseryProfile(profile) ? "/nursery" : "/profiles";
+  const profileGroup = profile ? groupOf(profile) : defaultGroup || UNGROUPED;
+  const backTo =
+    returnTo !== "/profiles"
+      ? returnTo
+      : profile && isNurseryProfile(profile)
+        ? "/nursery"
+        : profileGroup !== UNGROUPED && !isNurseryGroupName(profileGroup)
+          ? `/profiles?g=${encodeURIComponent(profileGroup)}`
+          : "/profiles";
   const allGroups = groups.data ?? [];
   const mergedGroups = defaultGroup && !allGroups.some((g) => g.name === defaultGroup)
     ? [...allGroups, { id: defaultGroup, name: defaultGroup, color: "#10b981", created_at: "", updated_at: "" }]
@@ -333,7 +341,7 @@ function Editor({
           {editor.dirty && <span aria-hidden className="h-2 w-2 rounded-full bg-warning" />}
           {editor.dirty ? "有改动尚未保存" : isEdit ? "没有修改" : "填好名称即可创建，其余都有默认值"}
         </span>
-        <Button onClick={() => navigate("/profiles")}>取消</Button>
+        <Button onClick={() => navigate(returnTo)}>取消</Button>
         <Button type="submit" variant="primary" icon={<Save className="h-3.5 w-3.5" />} loading={saving}>
           {isEdit ? "保存" : "创建"}
           <Kbd tone="inverse">{formatShortcut("mod+s")}</Kbd>

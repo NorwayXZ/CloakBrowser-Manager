@@ -1,15 +1,15 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { pinnedFirst, usePinnedProfiles } from "./pins";
-import { CheckCircle2, ChevronDown, Copy, Inbox, Laptop, Pencil, Play, RefreshCw, Search, SearchX, Smartphone, Sparkles, Sprout, Square, Trash2, UserRoundPlus, X } from "lucide-react";
+import { CheckCircle2, ChevronDown, Copy, FolderInput, FolderOutput, Inbox, Laptop, Pencil, Play, RefreshCw, Search, SearchX, Smartphone, Sparkles, Sprout, Square, Trash2, UserRoundPlus, X } from "lucide-react";
 import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router";
 import { request } from "../../shared/api/client";
 import { cn } from "../../shared/lib/cn";
 import { formatShortcut, useHotkeys } from "../../shared/lib/hotkeys";
-import { Button, EmptyState, ErrorState, IconButton, Input, Kbd, Menu, MenuItem, Skeleton, useToast } from "../../ui";
+import { Button, EmptyState, ErrorState, IconButton, Input, Kbd, Menu, MenuItem, MenuSeparator, Skeleton, useToast } from "../../ui";
 import { profileKeys, profilesApi, useGroups, useLicenseSeat, useProfiles } from "./api";
 import { useProfileActions } from "./actions";
-import { ALL_GROUPS, countByGroup, filterProfiles, formatDateTime, isNurseryGroupName, isNurseryProfile, isRunning, recentActivityOf } from "./format";
+import { ALL_GROUPS, countByGroup, filterProfiles, formatDateTime, groupOf, isNurseryGroupName, isNurseryProfile, isRunning, matchesSearch, recentActivityOf, UNGROUPED } from "./format";
 import { GroupBar } from "./GroupBar";
 import { useLaunch } from "./launch";
 import { computeNurseryBadge, useNurseryWarmupMap, type NurseryBadgeInfo } from "./nurseryStatus";
@@ -52,7 +52,7 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
   const [params, setParams] = useSearchParams();
   const query = params.get("q") ?? "";
   const deferredQuery = useDeferredValue(query);
-  const group = params.get("g") ?? ALL_GROUPS;
+  const rawGroup = params.get("g");
   const kind = (params.get("k") as NurseryKind | null) ?? "all";
   const activeId = params.get("p");
   const creating = params.get("create");
@@ -65,7 +65,7 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
   const queryClient = useQueryClient();
   const toast = useToast();
   const { launch, stop, busy } = useLaunch();
-  const { duplicate, trash, burn } = useProfileActions();
+  const { duplicate, trash, burn, moveToGroup } = useProfileActions();
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [warmingBusyId, setWarmingBusyId] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -75,6 +75,13 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
     () => (profiles.data ?? []).filter((p) => (isNursery ? isNurseryProfile(p) : !isNurseryProfile(p))),
     [isNursery, profiles.data],
   );
+  const activeProfile = useMemo(
+    () => (activeId ? all.find((p) => p.id === activeId) ?? null : null),
+    [activeId, all],
+  );
+  const group = isNursery
+    ? (rawGroup ?? ALL_GROUPS)
+    : (rawGroup ?? (activeProfile ? groupOf(activeProfile) : UNGROUPED));
   const nurseryWarmupMap = useNurseryWarmupMap(all, isNursery);
   const nurseryBadges = useMemo(() => {
     if (!isNursery) return undefined;
@@ -108,6 +115,10 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
     () => (groups.data ?? []).filter((g) => !isNurseryGroupName(g.name)),
     [groups.data],
   );
+  const userGroups = useMemo(
+    () => regularGroups.filter((g) => g.name !== UNGROUPED),
+    [regularGroups],
+  );
   const desktopCount = useMemo(() => all.filter((p) => p.platform !== "ios").length, [all]);
   const iosCount = useMemo(() => all.filter((p) => p.platform === "ios").length, [all]);
   const { pinned, toggle: togglePin } = usePinnedProfiles();
@@ -119,6 +130,12 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
     return pinnedFirst(byKind, pinned);
   }, [all, deferredQuery, group, isNursery, kind, pinned]);
   const counts = useMemo(() => countByGroup(all), [all]);
+  const otherGroupMatches = useMemo(() => {
+    if (isNursery || !deferredQuery.trim() || visible.length > 0) return [];
+    const byGroup = countByGroup(filterProfiles(all, deferredQuery, ALL_GROUPS));
+    byGroup.delete(group);
+    return [...byGroup.entries()].map(([name, count]) => ({ name, count }));
+  }, [all, deferredQuery, group, isNursery, visible.length]);
   const chosen = useMemo(() => all.filter((p) => selected.has(p.id)), [all, selected]);
   const runningCount = all.filter(isRunning).length;
   const { lastOpened, lastEdited } = useMemo(() => recentActivityOf(all), [all]);
@@ -152,11 +169,18 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
       setParams(
         (current) => {
           const next = new URLSearchParams(current);
-          // Clear conflicting search/group filters if they currently hide the target row
-          if (!visible.some((p) => p.id === target.id)) {
-            next.delete("q");
-            next.delete("g");
-            next.delete("k");
+          if (isNursery) {
+            if (!visible.some((p) => p.id === target.id)) {
+              next.delete("q");
+              next.delete("k");
+            }
+          } else {
+            const targetGroup = groupOf(target);
+            if (targetGroup === UNGROUPED) next.delete("g");
+            else next.set("g", targetGroup);
+            if (!matchesSearch(target, next.get("q") ?? "")) {
+              next.delete("q");
+            }
           }
           next.set("p", target.id);
           return next;
@@ -174,7 +198,7 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
         }
       });
     },
-    [setParams, visible],
+    [isNursery, setParams, visible],
   );
 
   const setParam = useCallback(
@@ -224,6 +248,36 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
     [visible],
   );
 
+  const handleMoveProfiles = useCallback(
+    async (targets: Profile[], targetGroup: string, clearAllSelection = false) => {
+      const done = await moveToGroup(targets, targetGroup);
+      if (!done) return;
+      if (clearAllSelection) {
+        setSelected(new Set());
+      } else {
+        const movedIds = new Set(targets.map((p) => p.id));
+        setSelected((current) => {
+          if (![...current].some((id) => movedIds.has(id))) return current;
+          const next = new Set(current);
+          movedIds.forEach((id) => next.delete(id));
+          return next;
+        });
+      }
+      if (activeId && targets.some((p) => p.id === activeId)) {
+        setParams(
+          (current) => {
+            const next = new URLSearchParams(current);
+            if (!isNursery && !next.has("g") && group !== UNGROUPED) next.set("g", group);
+            next.delete("p");
+            return next;
+          },
+          { replace: true },
+        );
+      }
+    },
+    [activeId, group, isNursery, moveToGroup, setParams],
+  );
+
   const actions: RowActions = useMemo(
     () => ({
       launch: (profile, mode, options) => void launch([profile], mode, options),
@@ -234,8 +288,9 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
       duplicate: (profile) => void duplicate([profile]),
       trash: (profile) => void trash([profile]),
       burn: (profile) => void burn(profile),
+      moveToGroup: isNursery ? undefined : (profile, targetGroup) => void handleMoveProfiles([profile], targetGroup, false),
     }),
-    [basePath, burn, duplicate, launch, navigate, stop, trash],
+    [basePath, burn, duplicate, handleMoveProfiles, isNursery, launch, navigate, stop, trash],
   );
 
   useHotkeys([
@@ -246,8 +301,17 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
       combo: "escape",
       handler: () => {
         if (overlayOpen()) return;
-        if (activeId) setParam("p", null);
-        else if (selected.size) setSelected(new Set());
+        if (activeId) {
+          setParams(
+            (current) => {
+              const next = new URLSearchParams(current);
+              if (!isNursery && !next.has("g") && group !== UNGROUPED) next.set("g", group);
+              next.delete("p");
+              return next;
+            },
+            { replace: true },
+          );
+        } else if (selected.size) setSelected(new Set());
       },
     },
   ]);
@@ -256,7 +320,7 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
   const showDevice = tableWidth === 0 || tableWidth >= 960;
   const showNotes = tableWidth === 0 || tableWidth >= 1160;
   const showGroup = !isNursery && group === ALL_GROUPS && (tableWidth === 0 || tableWidth >= 1280);
-  const filtered = query.trim() !== "" || group !== ALL_GROUPS || (isNursery && kind !== "all");
+  const filtered = query.trim() !== "" || (!isNursery ? group !== UNGROUPED : kind !== "all");
 
   return (
     <div className="flex h-full min-h-0 flex-col pt-5">
@@ -334,7 +398,25 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
               </div>
             </>
           ) : (
-            <GroupBar groups={regularGroups} loading={groups.isPending} counts={counts} total={all.length} value={group} onChange={(value) => setParam("g", value === ALL_GROUPS ? null : value)} />
+            <GroupBar
+              groups={regularGroups}
+              loading={groups.isPending}
+              counts={counts}
+              value={group}
+              onChange={(value) => {
+                setSelected(new Set());
+                setParams(
+                  (current) => {
+                    const next = new URLSearchParams(current);
+                    if (value === UNGROUPED) next.delete("g");
+                    else next.set("g", value);
+                    next.delete("p");
+                    return next;
+                  },
+                  { replace: true },
+                );
+              }}
+            />
           )}
 
           {selected.size > 0 ? (
@@ -350,6 +432,45 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
               <Button size="sm" icon={<Copy className="h-3 w-3" />} onClick={() => void duplicate(chosen)}>
                 复制
               </Button>
+              {!isNursery && (userGroups.length > 0 || chosen.some((p) => groupOf(p) !== UNGROUPED)) && (
+                <Menu
+                  align="start"
+                  trigger={
+                    <Button size="sm" icon={<FolderInput className="h-3 w-3" />}>
+                      移入分组
+                      <ChevronDown className="h-3 w-3" aria-hidden />
+                    </Button>
+                  }
+                >
+                  {userGroups.map((g) => (
+                    <MenuItem
+                      key={g.id}
+                      disabled={chosen.every((p) => groupOf(p) === g.name)}
+                      icon={
+                        g.color ? (
+                          <span aria-hidden className="h-2.5 w-2.5 rounded-full" style={{ background: g.color }} />
+                        ) : (
+                          <FolderInput className="h-4 w-4" />
+                        )
+                      }
+                      onSelect={() => void handleMoveProfiles(chosen, g.name, true)}
+                    >
+                      {g.name}
+                    </MenuItem>
+                  ))}
+                  {chosen.some((p) => groupOf(p) !== UNGROUPED) && (
+                    <>
+                      {userGroups.length > 0 && <MenuSeparator />}
+                      <MenuItem
+                        icon={<FolderOutput className="h-4 w-4" />}
+                        onSelect={() => void handleMoveProfiles(chosen, UNGROUPED, true)}
+                      >
+                        移回未分组（主页）
+                      </MenuItem>
+                    </>
+                  )}
+                </Menu>
+              )}
               <Button
                 size="sm"
                 variant="danger-ghost"
@@ -463,22 +584,64 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
               <EmptyState
                 icon={SearchX}
                 title="没有匹配的环境"
-                description={query ? `没有名称、代理、备注或 UA 包含“${query}”的环境${!isNursery && group !== ALL_GROUPS ? `（在“${group}”里）` : ""}。` : isNursery ? "当前类型下还没有产房环境。" : `“${group}”里还没有环境。`}
+                description={
+                  query
+                    ? otherGroupMatches.length > 0
+                      ? `“${group}”里没有包含“${query}”的环境；在其他分组找到匹配：${otherGroupMatches.map((m) => `${m.name}（${m.count}）`).join("、")}。`
+                      : `没有名称、代理、备注或 UA 包含“${query}”的环境${!isNursery ? `（在“${group}”里）` : ""}。`
+                    : isNursery
+                      ? "当前类型下还没有产房环境。"
+                      : group === UNGROUPED
+                        ? "“未分组”里还没有环境；已分组的环境在上方对应分组中查看。"
+                        : `“${group}”里还没有环境。`
+                }
                 action={
-                  filtered && (
-                    <Button
-                      onClick={() =>
-                        setParams((current) => {
-                          const next = new URLSearchParams(current);
-                          next.delete("q");
-                          next.delete("g");
-                          next.delete("k");
-                          return next;
-                        }, { replace: true })
-                      }
-                    >
-                      清除筛选
-                    </Button>
+                  (otherGroupMatches.length > 0 || filtered) && (
+                    <>
+                      {otherGroupMatches.map((match) => (
+                        <Button
+                          key={match.name}
+                          variant="primary"
+                          onClick={() =>
+                            setParams(
+                              (current) => {
+                                const next = new URLSearchParams(current);
+                                if (match.name === UNGROUPED) next.delete("g");
+                                else next.set("g", match.name);
+                                next.delete("p");
+                                return next;
+                              },
+                              { replace: true },
+                            )
+                          }
+                        >
+                          {`查看「${match.name}」（${match.count}）`}
+                        </Button>
+                      ))}
+                      {filtered && (
+                        <Button
+                          onClick={() =>
+                            setParams(
+                              (current) => {
+                                const next = new URLSearchParams(current);
+                                if (next.get("q")?.trim()) {
+                                  next.delete("q");
+                                } else {
+                                  next.delete("q");
+                                  next.delete("g");
+                                  next.delete("k");
+                                }
+                                next.delete("p");
+                                return next;
+                              },
+                              { replace: true },
+                            )
+                          }
+                        >
+                          清除筛选
+                        </Button>
+                      )}
+                    </>
                   )
                 }
               />
@@ -502,6 +665,7 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
               warmingBusyId={warmingBusyId}
               lastOpenedId={lastOpened?.id ?? null}
               lastEditedId={lastEdited?.id ?? null}
+              moveGroups={isNursery ? undefined : userGroups}
             />
           )}
         </div>
@@ -515,6 +679,8 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
             setParams((current) => {
               const next = new URLSearchParams(current);
               next.delete("create");
+              next.delete("g");
+              next.delete("q");
               next.set("p", id);
               return next;
             }, { replace: true })
@@ -528,6 +694,8 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
             setParams((current) => {
               const next = new URLSearchParams(current);
               next.delete("create");
+              next.delete("g");
+              next.delete("q");
               next.set("p", id);
               return next;
             }, { replace: true })

@@ -797,7 +797,7 @@ def create_profile(
                 fields.get("clipboard_sync", True),
                 fields.get("auto_launch", False),
                 fields.get("color_scheme"),
-                fields.get("group_name") or "未分组",
+                (fields.get("group_name") or "").strip() or "未分组",
                 fields.get("account_platform"),
                 encrypt_value(fields.get("cookies_json")),
                 json.dumps(fields.get("startup_urls") or []),
@@ -973,6 +973,8 @@ def update_profile(profile_id: str, **fields: Any) -> dict[str, Any] | None:
         fields["evolution_enabled"] = 1 if fields["evolution_enabled"] else 0
     if "fingerprint_options" in fields:
         fields["fingerprint_options_json"] = _dump_json_dict(fields.pop("fingerprint_options"))
+    if "group_name" in fields:
+        fields["group_name"] = (fields["group_name"] or "").strip() or "未分组"
     if fields.get("fingerprint_seed") is None:
         fields.pop("fingerprint_seed", None)
 

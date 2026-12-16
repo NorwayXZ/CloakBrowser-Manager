@@ -1,4 +1,4 @@
-import { Activity, ArrowLeftRight, Bug, CheckCircle2, Copy, Eraser, Flame, Link2, MapPin, MonitorPlay, MoreHorizontal, Pencil, Pin, Play, RefreshCw, RotateCcw, Sparkles, Square, Trash2 } from "lucide-react";
+import { Activity, ArrowLeftRight, Bug, CheckCircle2, Copy, Eraser, Flame, FolderInput, FolderOutput, Link2, MapPin, MonitorPlay, MoreHorizontal, Pencil, Pin, Play, RefreshCw, RotateCcw, Sparkles, Square, Trash2 } from "lucide-react";
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type UIEvent } from "react";
 import { cn } from "../../shared/lib/cn";
 import { matchesCombo } from "../../shared/lib/hotkeys";
@@ -23,10 +23,11 @@ import {
   screenText,
   seatFreeInfo,
   timezoneText,
+  UNGROUPED,
 } from "./format";
 import type { LaunchOptions } from "./launch";
 import { NoteField } from "./NoteField";
-import type { LaunchMode, Profile } from "./types";
+import type { LaunchMode, Profile, ProfileGroup } from "./types";
 
 export interface RowActions {
   launch: (profile: Profile, mode: LaunchMode, options?: LaunchOptions) => void;
@@ -37,6 +38,7 @@ export interface RowActions {
   duplicate: (profile: Profile) => void;
   trash: (profile: Profile) => void;
   burn: (profile: Profile) => void;
+  moveToGroup?: (profile: Profile, targetGroup: string) => void;
 }
 
 const INTERACTIVE = "button, a, input, textarea, select, [role=checkbox], [role=menuitem]";
@@ -64,6 +66,7 @@ interface ProfileRowProps {
   showDevice: boolean;
   showNotes: boolean;
   virtualActive: boolean;
+  moveGroups?: readonly ProfileGroup[];
   actions: RowActions;
   onToggle: (id: string) => void;
   onTogglePin?: (id: string) => void;
@@ -92,6 +95,7 @@ const ProfileRow = memo(function ProfileRow({
   showDevice,
   showNotes,
   virtualActive,
+  moveGroups,
   actions,
   onToggle,
   onTogglePin,
@@ -107,6 +111,11 @@ const ProfileRow = memo(function ProfileRow({
   const state = lastState(profile);
   const lease = running ? leaseOf(profile) : null;
   const seatFree = seatFreeInfo(profile);
+  const currentGroup = groupOf(profile);
+  const otherGroups = actions.moveToGroup
+    ? (moveGroups ?? []).filter((g) => g.name !== UNGROUPED && g.name !== currentGroup)
+    : [];
+  const canMoveBackToHome = Boolean(actions.moveToGroup) && currentGroup !== UNGROUPED;
   const recentKind = isLastOpened && isLastEdited ? "both" : isLastOpened ? "opened" : isLastEdited ? "edited" : undefined;
   const recentFrameClass =
     !isSelected && recentKind === "both"
@@ -385,6 +394,31 @@ const ProfileRow = memo(function ProfileRow({
             <MenuItem icon={<Copy className="h-4 w-4" />} onSelect={() => actions.duplicate(profile)}>
               复制
             </MenuItem>
+            {(otherGroups.length > 0 || canMoveBackToHome) && (
+              <>
+                <MenuSeparator />
+                {otherGroups.map((g) => (
+                  <MenuItem
+                    key={g.id}
+                    icon={
+                      g.color ? (
+                        <span aria-hidden className="h-2.5 w-2.5 rounded-full" style={{ background: g.color }} />
+                      ) : (
+                        <FolderInput className="h-4 w-4" />
+                      )
+                    }
+                    onSelect={() => actions.moveToGroup?.(profile, g.name)}
+                  >
+                    {`移入分组「${g.name}」`}
+                  </MenuItem>
+                ))}
+                {canMoveBackToHome && (
+                  <MenuItem icon={<FolderOutput className="h-4 w-4" />} onSelect={() => actions.moveToGroup?.(profile, UNGROUPED)}>
+                    移回未分组（主页）
+                  </MenuItem>
+                )}
+              </>
+            )}
             <MenuSeparator />
             <MenuItem icon={<Eraser className="h-4 w-4" />} onSelect={() => onOpenReset(profile)} disabled={isBusy} danger>
               一键重置环境
@@ -440,6 +474,7 @@ export function ProfileTable({
   warmingBusyId,
   lastOpenedId,
   lastEditedId,
+  moveGroups,
 }: {
   profiles: Profile[];
   selected: ReadonlySet<string>;
@@ -458,6 +493,7 @@ export function ProfileTable({
   warmingBusyId?: string | null;
   lastOpenedId?: string | null;
   lastEditedId?: string | null;
+  moveGroups?: readonly ProfileGroup[];
 }) {
   const toast = useToast();
   const [selfCheck, setSelfCheck] = useState<Profile | null>(null);
@@ -678,6 +714,7 @@ export function ProfileTable({
               showDevice={showDevice}
               showNotes={showNotes}
               virtualActive={range.active}
+              moveGroups={moveGroups}
               actions={actions}
               onToggle={onToggle}
               onTogglePin={onTogglePin}

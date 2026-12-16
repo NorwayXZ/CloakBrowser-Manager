@@ -1,7 +1,8 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { useCallback } from "react";
 import { useConfirm, useToast } from "../../ui";
-import { profilesApi, useInvalidateProfiles } from "./api";
-import { duplicatePayload, isRunning } from "./format";
+import { profileKeys, profilesApi, useInvalidateProfiles } from "./api";
+import { duplicatePayload, groupOf, isRunning, UNGROUPED } from "./format";
 import type { Profile } from "./types";
 
 function message(error: unknown) {
@@ -17,7 +18,47 @@ function message(error: unknown) {
 export function useProfileActions() {
   const toast = useToast();
   const confirm = useConfirm();
+  const queryClient = useQueryClient();
   const invalidate = useInvalidateProfiles();
+
+  const moveToGroup = useCallback(
+    async (profiles: Profile[], targetGroup: string): Promise<boolean> => {
+      const normalized = targetGroup.trim() || UNGROUPED;
+      const targets = profiles.filter((p) => groupOf(p) !== normalized);
+      if (targets.length === 0) return false;
+      const moved: Profile[] = [];
+      for (const profile of targets) {
+        try {
+          const saved = await profilesApi.update(profile.id, { group_name: normalized });
+          moved.push(saved);
+        } catch (error) {
+          toast.show({ tone: "error", title: `没能移动「${profile.name}」`, description: message(error) });
+        }
+      }
+      if (moved.length > 0) {
+        const byId = new Map(moved.map((p) => [p.id, p]));
+        queryClient.setQueryData<Profile[]>(profileKeys.list, (list) =>
+          list?.map((p) => byId.get(p.id) ?? p),
+        );
+      }
+      await invalidate();
+      if (moved.length > 0) {
+        const toHome = normalized === UNGROUPED;
+        toast.show({
+          tone: "success",
+          title: toHome
+            ? moved.length === 1
+              ? `已将「${moved[0]!.name}」移回未分组（主页）`
+              : `已将 ${moved.length} 个环境移回未分组（主页）`
+            : moved.length === 1
+              ? `已将「${moved[0]!.name}」移入分组「${normalized}」`
+              : `已将 ${moved.length} 个环境移入分组「${normalized}」`,
+        });
+      }
+      return moved.length > 0;
+    },
+    [invalidate, queryClient, toast],
+  );
 
   const duplicate = useCallback(
     async (profiles: Profile[]) => {
@@ -115,5 +156,5 @@ export function useProfileActions() {
     [confirm, invalidate, toast],
   );
 
-  return { duplicate, trash, burn };
+  return { duplicate, trash, burn, moveToGroup };
 }

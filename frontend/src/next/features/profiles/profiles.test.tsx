@@ -64,8 +64,10 @@ function openMenu(button: HTMLElement) {
 async function renderList(extra: MockRoute[] = [], path = "/profiles") {
   const fetchMock = mockFetch(routes(extra));
   const utils = renderApp(path);
-  // hidden: a dialog opened from the URL hides the list from the accessibility tree.
-  if (profiles.length && !path.includes("/viewer")) await screen.findByRole("row", { name: profiles[0]!.name, hidden: true });
+  // Wait for the profile query to settle (ListSkeleton unmounts once loaded, even when a URL dialog is open).
+  if (!path.includes("/viewer")) {
+    await waitFor(() => expect(utils.container.querySelector('[aria-label="正在读取环境列表"]')).toBeNull());
+  }
   return { fetchMock, ...utils };
 }
 
@@ -89,14 +91,26 @@ afterEach(() => {
 });
 
 describe("environment list", () => {
-  it("lists every environment with its exit, group and state, and counts them", async () => {
+  it("shows only ungrouped environments on the homepage and keeps grouped ones inside their group tabs", async () => {
     await renderList();
     expect(screen.getByText("共 3 个 · 运行中 0")).toBeInTheDocument();
+    const rail = screen.getByRole("navigation", { name: "分组" });
+    expect(within(rail).queryByRole("button", { name: /^全部/ })).not.toBeInTheDocument();
+    expect(within(rail).getByRole("button", { name: /^未分组/ })).toHaveAttribute("aria-current", "true");
+
+    // Homepage shows ONLY ungrouped profiles (Etsy UK, 临时甲) and hides grouped Amazon Seller #1
+    expect(screen.getByRole("row", { name: "Etsy UK" })).toBeInTheDocument();
+    expect(within(row("临时甲")).getByText("一次性")).toBeInTheDocument();
+    expect(screen.queryByRole("row", { name: "Amazon Seller #1" })).not.toBeInTheDocument();
+
+    // Clicking the group tab shows ONLY grouped profiles in that group
+    fireEvent.click(within(rail).getByRole("button", { name: /^美国账号/ }));
+    expect(screen.queryByRole("row", { name: "Etsy UK" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("row", { name: "临时甲" })).not.toBeInTheDocument();
     const amazon = row("Amazon Seller #1");
     expect(within(amazon).getByText("203.0.113.24:1080")).toBeInTheDocument();
     expect(within(amazon).getByText("SOCKS5")).toBeInTheDocument();
     expect(within(amazon).queryByText(/u:p/)).not.toBeInTheDocument();
-    expect(within(row("临时甲")).getByText("一次性")).toBeInTheDocument();
     expect(within(amazon).queryByText("一次性")).not.toBeInTheDocument();
   });
 
@@ -107,14 +121,25 @@ describe("environment list", () => {
     expect(within(row("失败号")).getByText("授权并发已满，请先关闭其他防检测浏览器")).toBeInTheDocument();
   });
 
-  it("searches notes, proxy and UA, and offers to clear a search that matches nothing", async () => {
+  it("searches within the active group, hints at cross-group matches without polluting homepage, and clears search", async () => {
     await renderList();
     const search = screen.getByRole("textbox", { name: "搜索环境" });
-    fireEvent.change(search, { target: { value: "主店铺" } });
-    expect(screen.getByRole("row", { name: "Amazon Seller #1" })).toBeInTheDocument();
-    expect(screen.queryByRole("row", { name: "Etsy UK" })).not.toBeInTheDocument();
     fireEvent.change(search, { target: { value: "special" } });
     expect(screen.getByRole("row", { name: "Etsy UK" })).toBeInTheDocument();
+    expect(screen.queryByRole("row", { name: "临时甲" })).not.toBeInTheDocument();
+
+    // "主店铺" belongs to grouped Amazon Seller #1 — never shown on homepage, but offers 1-click jump to its group
+    fireEvent.change(search, { target: { value: "主店铺" } });
+    expect(screen.queryByRole("row", { name: "Amazon Seller #1" })).not.toBeInTheDocument();
+    expect(screen.getByText("没有匹配的环境")).toBeInTheDocument();
+    expect(screen.getByText(/在其他分组找到匹配：美国账号（1）/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "查看「美国账号」（1）" }));
+    expect(screen.getByRole("row", { name: "Amazon Seller #1" })).toBeInTheDocument();
+    expect(screen.queryByRole("row", { name: "Etsy UK" })).not.toBeInTheDocument();
+
+    // Return to homepage and verify clearing a no-match search
+    const rail = screen.getByRole("navigation", { name: "分组" });
+    fireEvent.click(within(rail).getByRole("button", { name: /^未分组/ }));
     fireEvent.change(search, { target: { value: "没有这个" } });
     expect(screen.getByText("没有匹配的环境")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "清除筛选" }));
@@ -132,21 +157,104 @@ describe("environment list", () => {
     expect(screen.queryByRole("row", { name: "Amazon Seller #1" })).not.toBeInTheDocument();
   });
 
-  it("creates and deletes groups; deleting says the environments go back to 未分组", async () => {
-    const { fetchMock } = await renderList([
+  it("creates and deletes groups; deleting the active group returns to 未分组 homepage", async () => {
+    const { fetchMock, router } = await renderList([
       { method: "POST", path: "/api/groups", respond: { id: "g2", name: "日本账号", color: null, created_at: "", updated_at: "" } },
-      { method: "DELETE", path: "/api/groups/g1", respond: { ok: true } },
+      {
+        method: "DELETE",
+        path: "/api/groups/g1",
+        respond: () => {
+          profiles = profiles.map((p) => (p.group_name === "美国账号" ? { ...p, group_name: "未分组" } : p));
+          return { ok: true };
+        },
+      },
     ]);
     fireEvent.click(screen.getByRole("button", { name: "新建分组" }));
     fireEvent.change(screen.getByRole("textbox", { name: "新分组名称" }), { target: { value: "日本账号" } });
     fireEvent.click(screen.getByRole("button", { name: "添加" }));
     await waitFor(() => expect(bodyOf(calls(fetchMock, "POST", /\/api\/groups$/)[0])).toEqual({ name: "日本账号" }));
 
+    const rail = screen.getByRole("navigation", { name: "分组" });
+    fireEvent.click(within(rail).getByRole("button", { name: /^美国账号/ }));
+    expect(router.state.location.search).toBe("?g=%E7%BE%8E%E5%9B%BD%E8%B4%A6%E5%8F%B7");
+
     fireEvent.click(screen.getByRole("button", { name: "删除分组「美国账号」" }));
     const dialog = await screen.findByRole("dialog", { name: "删除分组「美国账号」？" });
     expect(dialog).toHaveTextContent("其中 1 个环境会回到“未分组”");
     fireEvent.click(within(dialog).getByRole("button", { name: "删除分组" }));
     await waitFor(() => expect(calls(fetchMock, "DELETE", /\/api\/groups\/g1$/)).toHaveLength(1));
+    await waitFor(() => expect(router.state.location.search).toBe(""));
+    expect(await screen.findByRole("row", { name: "Amazon Seller #1" })).toBeInTheDocument();
+  });
+
+  it("moves environments into a group from the homepage and back to 未分组 via row menu and batch toolbar", async () => {
+    const putProfile = (id: string): MockRoute => ({
+      method: "PUT",
+      path: `/api/profiles/${id}`,
+      respond: (body: unknown) => {
+        const patch = body as { group_name: string };
+        let saved: Profile | undefined;
+        profiles = profiles.map((p) => {
+          if (p.id !== id) return p;
+          saved = { ...p, group_name: patch.group_name };
+          return saved;
+        });
+        return saved!;
+      },
+    });
+    const { fetchMock, container } = await renderList([putProfile("e"), putProfile("d1"), putProfile("a")]);
+
+    // 1. Single-row move from homepage (未分组) -> 美国账号
+    openMenu(screen.getByRole("button", { name: "「Etsy UK」的更多操作" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "移入分组「美国账号」" }));
+    await waitFor(() => expect(bodyOf(calls(fetchMock, "PUT", /\/api\/profiles\/e$/)[0])).toEqual({ group_name: "美国账号" }));
+    expect(await screen.findByText("已将「Etsy UK」移入分组「美国账号」")).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("row", { name: "Etsy UK" })).not.toBeInTheDocument());
+    expect(screen.getByRole("row", { name: "临时甲" })).toBeInTheDocument();
+
+    // 2. Batch move remaining ungrouped row from homepage -> 美国账号
+    fireEvent.click(screen.getByRole("checkbox", { name: "选择「临时甲」" }));
+    const bar = screen.getByRole("toolbar", { name: "批量操作" });
+    openMenu(within(bar).getByRole("button", { name: /移入分组/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "美国账号" }));
+    await waitFor(() => expect(bodyOf(calls(fetchMock, "PUT", /\/api\/profiles\/d1$/)[0])).toEqual({ group_name: "美国账号" }));
+    await waitFor(() => expect(screen.queryByRole("toolbar", { name: "批量操作" })).not.toBeInTheDocument());
+    expect(await screen.findByText(/“未分组”里还没有环境/)).toBeInTheDocument();
+
+    // 3. Switch to 美国账号 -> all 3 profiles are inside the group; move Etsy UK back to 未分组（主页）
+    const rail = screen.getByRole("navigation", { name: "分组" });
+    fireEvent.click(within(rail).getByRole("button", { name: /^美国账号/ }));
+    expect(screen.getByRole("row", { name: "Amazon Seller #1" })).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: "Etsy UK" })).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: "临时甲" })).toBeInTheDocument();
+
+    openMenu(screen.getByRole("button", { name: "「Etsy UK」的更多操作" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "移回未分组（主页）" }));
+    await waitFor(() => expect(bodyOf(calls(fetchMock, "PUT", /\/api\/profiles\/e$/).at(-1))).toEqual({ group_name: "未分组" }));
+    expect(await screen.findByText("已将「Etsy UK」移回未分组（主页）")).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("row", { name: "Etsy UK" })).not.toBeInTheDocument());
+
+    // 4. Switch back to 未分组 homepage -> Etsy UK is back on homepage while grouped profiles remain in 美国账号
+    fireEvent.click(within(rail).getByRole("button", { name: /^未分组/ }));
+    expect(screen.getByRole("row", { name: "Etsy UK" })).toBeInTheDocument();
+    expect(screen.queryByRole("row", { name: "Amazon Seller #1" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("row", { name: "临时甲" })).not.toBeInTheDocument();
+    await expectNoAxeViolations(container);
+  });
+
+  it("surfaces implicit API/agent group names as group tabs so grouped profiles stay off homepage without becoming unreachable", async () => {
+    profiles = [
+      ETSY,
+      makeProfile({ id: "orphan-1", name: "Agent 备用号", group_name: "备用组" }),
+    ];
+    await renderList();
+    expect(screen.getByRole("row", { name: "Etsy UK" })).toBeInTheDocument();
+    expect(screen.queryByRole("row", { name: "Agent 备用号" })).not.toBeInTheDocument();
+
+    const rail = screen.getByRole("navigation", { name: "分组" });
+    fireEvent.click(within(rail).getByRole("button", { name: /^备用组/ }));
+    expect(screen.getByRole("row", { name: "Agent 备用号" })).toBeInTheDocument();
+    expect(screen.queryByRole("row", { name: "Etsy UK" })).not.toBeInTheDocument();
   });
 
   it("shows an empty state with all three ways to create", async () => {
@@ -166,11 +274,14 @@ describe("environment list", () => {
     fail = false;
     mockFetch(routes());
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
-    expect(await screen.findByRole("row", { name: "Amazon Seller #1" })).toBeInTheDocument();
+    expect(await screen.findByRole("row", { name: "Etsy UK" })).toBeInTheDocument();
   });
 
   it("shows device, screen and time zone in the row, and has no accessibility violations", async () => {
-    profiles = [makeProfile({ id: "w", name: "Win 号", platform: "windows", device_profile: "Dell XPS 13", screen_width: 1920, screen_height: 1080, geoip: false, timezone: "America/New_York", locale: "en-US" }), AMAZON];
+    profiles = [
+      makeProfile({ id: "w", name: "Win 号", platform: "windows", device_profile: "Dell XPS 13", screen_width: 1920, screen_height: 1080, geoip: false, timezone: "America/New_York", locale: "en-US" }),
+      { ...AMAZON, group_name: "未分组" },
+    ];
     const { container } = await renderList([], "/profiles?p=a");
     expect(within(row("Win 号")).getByText("Dell XPS 13")).toBeInTheDocument();
     expect(within(row("Win 号")).getByText("Windows · 1920 × 1080 · America/New_York · en-US")).toBeInTheDocument();
@@ -183,18 +294,17 @@ describe("environment list", () => {
 describe("selection and keyboard", () => {
   it("selects rows and offers batch actions; Esc clears", async () => {
     await renderList();
-    fireEvent.click(screen.getByRole("checkbox", { name: "选择「Amazon Seller #1」" }));
     fireEvent.click(screen.getByRole("checkbox", { name: "选择「Etsy UK」" }));
     const bar = screen.getByRole("toolbar", { name: "批量操作" });
-    expect(bar).toHaveTextContent("已选 2 个");
+    expect(bar).toHaveTextContent("已选 1 个");
     fireEvent.click(screen.getByRole("checkbox", { name: "全选当前列表" }));
-    expect(bar).toHaveTextContent("已选 3 个");
+    expect(bar).toHaveTextContent("已选 2 个");
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("toolbar", { name: "批量操作" })).not.toBeInTheDocument();
   });
 
   it("closes, copies and trashes the selection in one go", async () => {
-    profiles = [{ ...AMAZON, status: "running" }, { ...ETSY, status: "running" }, TEMP];
+    profiles = [{ ...AMAZON, group_name: "未分组", status: "running" }, { ...ETSY, status: "running" }, TEMP];
     const { fetchMock } = await renderList([
       { method: "POST", path: /\/stop$/, respond: { ok: true } },
       { method: "POST", path: "/api/profiles", respond: (body: unknown) => ({ ...AMAZON, id: "copy", ...(body as object) }) },
@@ -228,9 +338,11 @@ describe("selection and keyboard", () => {
 
   it("moves with the arrow keys, selects with Space and edits with Enter", async () => {
     const { router } = await renderList();
-    const first = row("Amazon Seller #1");
+    const first = row("Etsy UK");
     first.focus();
     fireEvent.keyDown(first, { key: "ArrowDown" });
+    expect(row("临时甲")).toHaveFocus();
+    fireEvent.keyDown(row("临时甲"), { key: "ArrowUp" });
     expect(row("Etsy UK")).toHaveFocus();
     fireEvent.keyDown(row("Etsy UK"), { key: " " });
     expect(screen.getByRole("checkbox", { name: "选择「Etsy UK」" })).toBeChecked();
@@ -333,8 +445,8 @@ describe("launching", () => {
       { path: /\/preflight/, respond: PASS },
       { method: "POST", path: /\/launch$/, respond: { profile_id: "x", status: "running", runtime_mode: "docker", viewer_mode: "vnc", launch_mode: "manual" } },
     ]);
-    fireEvent.click(screen.getByRole("checkbox", { name: "选择「Amazon Seller #1」" }));
     fireEvent.click(screen.getByRole("checkbox", { name: "选择「Etsy UK」" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "选择「临时甲」" }));
     fireEvent.click(within(screen.getByRole("toolbar", { name: "批量操作" })).getByRole("button", { name: /打开/ }));
     const dialog = await screen.findByRole("dialog", { name: "打开前检查（2 个环境）" });
     fireEvent.click(within(dialog).getByRole("button", { name: "继续启动" }));
@@ -415,7 +527,7 @@ describe("row details", () => {
   });
 
   it("copies an environment as 「名称 副本」 with a fresh seed", async () => {
-    const { fetchMock } = await renderList([{ method: "POST", path: "/api/profiles", respond: { ...AMAZON, id: "a2", name: "Amazon Seller #1 副本" } }]);
+    const { fetchMock } = await renderList([{ method: "POST", path: "/api/profiles", respond: { ...AMAZON, id: "a2", name: "Amazon Seller #1 副本" } }], "/profiles?g=美国账号");
     openMenu(screen.getByRole("button", { name: "「Amazon Seller #1」的更多操作" }));
     fireEvent.click(await screen.findByRole("menuitem", { name: "复制" }));
     await waitFor(() => expect(calls(fetchMock, "POST", /\/api\/profiles$/)).toHaveLength(1));
@@ -429,7 +541,7 @@ describe("agent lease", () => {
   const LEASE = { holder: "codex", kind: "agent", acquired_at: "2026-10-26T01:00:00Z", expires_at: "2026-10-26T01:10:00Z", seconds_left: 540 };
 
   it("shows who drives a running environment and takes it over", async () => {
-    profiles = [{ ...AMAZON, status: "running", agent_lease: LEASE }, ETSY];
+    profiles = [{ ...AMAZON, group_name: "未分组", status: "running", agent_lease: LEASE }, ETSY];
     const { fetchMock } = await renderList([
       {
         method: "POST",
@@ -463,7 +575,7 @@ describe("agent lease", () => {
           return { released: true };
         },
       },
-    ]);
+    ], "/profiles?g=美国账号");
     fireEvent.click(within(row("Amazon Seller #1")).getByRole("button", { name: "把「Amazon Seller #1」归还给 AI" }));
     await waitFor(() => expect(calls(fetchMock, "DELETE", /\/lease$/)).toHaveLength(1));
     await waitFor(() => expect(within(row("Amazon Seller #1")).queryByTestId("agent-lease")).not.toBeInTheDocument());
@@ -471,7 +583,7 @@ describe("agent lease", () => {
 
   it("says why a takeover failed and does not open the details", async () => {
     profiles = [{ ...AMAZON, status: "running", agent_lease: LEASE }];
-    await renderList([{ method: "POST", path: "/api/profiles/a/lease/takeover", status: 409, respond: { detail: "租约已过期" } }]);
+    await renderList([{ method: "POST", path: "/api/profiles/a/lease/takeover", status: 409, respond: { detail: "租约已过期" } }], "/profiles?g=美国账号");
     fireEvent.click(within(row("Amazon Seller #1")).getByRole("button", { name: "接管「Amazon Seller #1」" }));
     expect(await screen.findByText("没能接管「Amazon Seller #1」")).toBeInTheDocument();
     expect(screen.getByText("租约已过期")).toBeInTheDocument();
@@ -480,7 +592,7 @@ describe("agent lease", () => {
 
   it("shows no lease on a stopped environment", async () => {
     profiles = [{ ...AMAZON, agent_lease: LEASE }];
-    await renderList();
+    await renderList([], "/profiles?g=美国账号");
     expect(screen.queryByTestId("agent-lease")).not.toBeInTheDocument();
   });
 });
@@ -546,7 +658,7 @@ describe("one-click reset", () => {
       { path: "/api/mail/addresses?profile_id=a", respond: [] },
       { path: "/api/profiles/a/vault", respond: { ok: true, entries: [] } },
       { method: "POST", path: "/api/profiles/a/reset", respond: { ...RESET, profile: AMAZON } },
-    ]);
+    ], "/profiles?g=美国账号");
     openMenu(screen.getByRole("button", { name: "「Amazon Seller #1」的更多操作" }));
     fireEvent.click(await screen.findByRole("menuitem", { name: "一键重置环境" }));
     const dialog = await screen.findByRole("dialog", { name: "把「Amazon Seller #1」重置为全新环境？" });
@@ -573,7 +685,7 @@ describe("one-click reset", () => {
       { path: "/api/mail/addresses?profile_id=a", respond: [{ address: "x@mail.test" }, { address: "y@mail.test" }] },
       { path: "/api/profiles/a/vault", respond: { ok: true, entries: [{ id: "v1" }] } },
       { method: "POST", path: "/api/profiles/a/reset", respond: { ...RESET, bindings: "delete", profile: AMAZON } },
-    ]);
+    ], "/profiles?g=美国账号");
     openMenu(screen.getByRole("button", { name: "「Amazon Seller #1」的更多操作" }));
     fireEvent.click(await screen.findByRole("menuitem", { name: "一键重置环境" }));
     const dialog = await screen.findByRole("dialog");
@@ -754,12 +866,15 @@ describe("nursery isolation", () => {
     };
 
     const { router } = await renderList([extraGroups, warmupRoute], "/profiles");
-    expect(await screen.findByText("Amazon Seller #1")).toBeInTheDocument();
-    expect(screen.getByText("Etsy UK")).toBeInTheDocument();
+    expect(await screen.findByText("Etsy UK")).toBeInTheDocument();
+    expect(screen.queryByText("Amazon Seller #1")).not.toBeInTheDocument();
     expect(screen.queryByText("Gmail电脑产房-1")).not.toBeInTheDocument();
     expect(screen.queryByText("Gmail产房-1")).not.toBeInTheDocument();
     const groupNav = screen.getByRole("navigation", { name: "分组" });
     expect(within(groupNav).queryByText("Gmail 专用产房")).not.toBeInTheDocument();
+    fireEvent.click(within(groupNav).getByRole("button", { name: /^美国账号/ }));
+    expect(screen.getByText("Amazon Seller #1")).toBeInTheDocument();
+    expect(screen.queryByText("Gmail电脑产房-1")).not.toBeInTheDocument();
 
     const pageNav = screen.getByRole("navigation", { name: "页面" });
     fireEvent.click(within(pageNav).getByRole("link", { name: "产房" }));
@@ -817,7 +932,7 @@ describe("nursery isolation", () => {
           };
         },
       },
-    ]);
+    ], "/profiles?g=美国账号");
 
     const switchBtn = screen.getByRole("button", { name: "切换「Amazon Seller #1」的代理" });
     expect(switchBtn).toHaveAttribute("title", "切换代理并同步 WebRTC / 时区指纹");
@@ -912,7 +1027,7 @@ describe("nursery isolation", () => {
           };
         },
       },
-    ]);
+    ], "/profiles?g=美国账号");
 
     fireEvent.click(screen.getByRole("button", { name: "切换「Amazon Seller #1」的代理" }));
     const dialog = await screen.findByRole("dialog", { name: /切换代理 · Amazon Seller #1/ });
@@ -1048,7 +1163,7 @@ describe("homepage inline name, exit proxy & IP rotation dashboard", () => {
           return updated;
         },
       },
-    ]);
+    ], "/profiles?g=美国账号");
 
     fireEvent.click(screen.getByRole("button", { name: "修改「Amazon Seller #1」的名称" }));
     const input = screen.getByRole("textbox", { name: "「Amazon Seller #1」的名称" });
@@ -1093,7 +1208,7 @@ describe("homepage inline name, exit proxy & IP rotation dashboard", () => {
           };
         },
       },
-    ]);
+    ], "/profiles?g=美国账号");
 
     // Click the exit IP display itself right in the homepage row
     fireEvent.click(within(row("Amazon Seller #1")).getByText("203.0.113.24:1080"));
@@ -1159,7 +1274,7 @@ describe("homepage inline name, exit proxy & IP rotation dashboard", () => {
           requires_reconnect: true,
         },
       },
-    ]);
+    ], "/profiles?g=美国账号");
 
     // Step 1: Clicking "一键换 IP" enters the dedicated page WITHOUT triggering any rotation request
     fireEvent.click(within(row("Amazon Seller #1")).getByRole("button", { name: "一键换 IP「Amazon Seller #1」" }));
@@ -1199,25 +1314,26 @@ describe("homepage inline name, exit proxy & IP rotation dashboard", () => {
 
     await renderList();
 
-    const amazonRow = row("Amazon Seller #1");
+    // Homepage initially shows ungrouped Etsy UK & 临时甲; grouped Amazon Seller #1 stays in 美国账号
+    expect(screen.queryByRole("row", { name: "Amazon Seller #1" })).not.toBeInTheDocument();
     const etsyRow = row("Etsy UK");
     const tempRow = row("临时甲");
 
-    expect(amazonRow).toHaveAttribute("data-recent", "opened");
-    expect(within(amazonRow).getByText("最近打开")).toBeInTheDocument();
-
     expect(etsyRow).toHaveAttribute("data-recent", "edited");
     expect(within(etsyRow).getByText("最近修改")).toBeInTheDocument();
-
     expect(tempRow).not.toHaveAttribute("data-recent");
 
-    // Filter to "美国账号" (hides Etsy UK), then click the top "最近修改 · Etsy UK" locator pill to jump straight to it
-    const groupNav = screen.getByRole("navigation", { name: "分组" });
-    fireEvent.click(within(groupNav).getByRole("button", { name: /^美国账号/ }));
+    // Clicking "最近打开 · Amazon Seller #1" automatically switches into its "美国账号" group tab and focuses it
+    fireEvent.click(screen.getByRole("button", { name: "最近打开 · Amazon Seller #1" }));
+    const amazonRow = await screen.findByRole("row", { name: "Amazon Seller #1" });
+    expect(amazonRow).toHaveAttribute("data-recent", "opened");
+    expect(within(amazonRow).getByText("最近打开")).toBeInTheDocument();
     expect(screen.queryByRole("row", { name: "Etsy UK" })).not.toBeInTheDocument();
 
+    // Clicking "最近修改 · Etsy UK" jumps back to the 未分组 homepage
     fireEvent.click(screen.getByRole("button", { name: "最近修改 · Etsy UK" }));
     expect(await screen.findByRole("row", { name: "Etsy UK" })).toBeInTheDocument();
+    expect(screen.queryByRole("row", { name: "Amazon Seller #1" })).not.toBeInTheDocument();
   });
 
   it("displays real-time license seat status in the top bar and notifies when a cooling cloud seat becomes ready", async () => {
@@ -1265,7 +1381,7 @@ describe("homepage inline name, exit proxy & IP rotation dashboard", () => {
 
   it("marks seat-free browsers (145 open-source CloakBrowser, Apple WebKit, System Chrome) with an unmistakable 不占名额 badge on the homepage", async () => {
     profiles = [
-      makeProfile({ ...AMAZON, id: "pro-158", name: "主力 Pro 号", browser_engine: "cloakbrowser", kernel_version: "158.0.8127.36.1" }),
+      makeProfile({ ...AMAZON, id: "pro-158", name: "主力 Pro 号", group_name: "未分组", browser_engine: "cloakbrowser", kernel_version: "158.0.8127.36.1" }),
       makeProfile({ ...ETSY, id: "oss-145", name: "开源多开 145 号", browser_engine: "cloakbrowser", kernel_version: "145.0.7632.109.2" }),
       makeProfile({ id: "ios-wk", name: "苹果手机 WebKit 号", browser_engine: "auto", platform: "ios", device_profile: null, screen_width: 1920, screen_height: 1080 }),
       makeProfile({ id: "sys-ch", name: "系统 Chrome 辅助号", browser_engine: "system_chrome" }),
