@@ -69,20 +69,6 @@ STOCK_DEFAULT_USER_AGENTS = frozenset({
     SAFARI_18_USER_AGENT,
     SAFARI_26_USER_AGENT,
 })
-_STOCK_IOS_UA_RE = re.compile(
-    r"^Mozilla/5\.0 \(iPhone; CPU iPhone OS (?:17_\d+|18_\d+) like Mac OS X\) "
-    r"AppleWebKit/605\.1\.15 \(KHTML, like Gecko\) "
-    r"Version/(?:17\.\d+|18\.\d+|26\.\d+) Mobile/15E148 Safari/604\.1$"
-)
-
-
-def _host_macos_major() -> int:
-    try:
-        ver = platform.mac_ver()[0] or ""
-        head = (ver.split(".", 1)[0] or "").strip()
-        return int(head) if head.isdigit() else 0
-    except Exception:
-        return 0
 
 
 def resolve_webkit_user_agent(
@@ -92,25 +78,10 @@ def resolve_webkit_user_agent(
 ) -> str:
     """Pick a host-TLS-aligned default iPhone Safari UA while preserving custom UAs.
 
-    On macOS 26+ (``Network.framework`` emits ``X25519MLKEM768`` PQ key shares and
-    HTTPS ``zstd``, and ``webkit-2370`` exposes Safari 26+ JS/CSS features), stock
-    profiles resolve to ``Version/26.3``; on older macOS hosts (14/15), stock
-    profiles resolve to ``Version/18.6``.
+    Delegates to ``ios_persona.effective_user_agent`` so launch, JS stealth, and
+    ``fingerprint_report`` share one exact source of truth.
     """
-    raw = str(profile.get("user_agent") or "").strip()
-    stock_candidates = set(STOCK_DEFAULT_USER_AGENTS)
-    stock_candidates.add(str(getattr(ios_persona, "USER_AGENT", "") or "").strip())
-    for legacy in getattr(ios_persona, "LEGACY_DEFAULT_USER_AGENTS", ()) or ():
-        if isinstance(legacy, str) and legacy.strip():
-            stock_candidates.add(legacy.strip())
-
-    if raw and raw not in stock_candidates and not _STOCK_IOS_UA_RE.match(raw):
-        return raw
-
-    mac_major = _host_macos_major() if host_macos_major is None else int(host_macos_major)
-    if mac_major >= 26:
-        return SAFARI_26_USER_AGENT
-    return SAFARI_18_USER_AGENT
+    return ios_persona.effective_user_agent(profile, host_macos_major=host_macos_major)
 
 
 def apple_languages_for_locale(locale: str | None) -> list[str]:
@@ -2161,7 +2132,7 @@ def init_script(
         "height": int(filled["screen_height"]),
         "hc": int(filled.get("hardware_concurrency") or ios_persona.HARDWARE_CONCURRENCY),
         "maxTouchPoints": ios_persona.MAX_TOUCH_POINTS,
-        "hasProxy": bool(has_proxy or options.webrtc in {"disable", "custom"}),
+        "hasProxy": bool(has_proxy or bool(filled.get("proxy")) or options.webrtc in {"proxy", "disable", "custom"}),
         "sameWindowLinks": bool(same_window_links),
         "noise": options.noise is not False and isinstance(seed, int),
         "seed": int(seed) if isinstance(seed, int) else None,

@@ -206,6 +206,16 @@ def test_resolve_webkit_user_agent_aligns_with_host_macos_and_preserves_custom()
     assert webkit_ios.resolve_webkit_user_agent({"user_agent": custom_ua}, host_macos_major=26) == custom_ua
     assert webkit_ios.resolve_webkit_user_agent({"user_agent": custom_ua}, host_macos_major=15) == custom_ua
 
+    custom_safari_ua = (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 "
+        "(KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1"
+    )
+    assert webkit_ios.resolve_webkit_user_agent({"user_agent": custom_safari_ua}, host_macos_major=26) == custom_safari_ua
+
+    # Default webrtc="proxy" activates WrappedRTC even when launched without per-profile browser_proxy (e.g. system Clash/Surge).
+    script_no_proxy = webkit_ios.init_script(_webkit_iphone(), has_proxy=False)
+    assert '"hasProxy": true' in script_no_proxy
+
     assert webkit_ios.apple_languages_for_locale("en-US") == ["en-US", "en"]
     assert webkit_ios.apple_languages_for_locale("ja-JP") == ["ja-JP", "ja"]
     assert webkit_ios.apple_languages_for_locale("ru-RU") == ["ru-RU", "ru"]

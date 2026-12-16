@@ -185,10 +185,7 @@ def test_frontend_presets_match_the_backend_table():
         match = re.search(rf'iphoneProfile\(\s*"{device_id}",\s*"[^"]*",\s*(\d+),\s*(\d+)', text)
         assert match, f"{device_id} is missing from the editor presets"
         assert (int(match.group(1)), int(match.group(2))) == (width, height)
-    # Accepts USER_AGENT (and legacy default prior to parallel frontend preset merge).
-    assert ios_persona.USER_AGENT in text or any(
-        legacy in text for legacy in ios_persona.LEGACY_DEFAULT_USER_AGENTS
-    )
+    assert ios_persona.USER_AGENT in text
 
 
 # --- workers: the patch goes in front of the script as the browser fetches it -------------------
