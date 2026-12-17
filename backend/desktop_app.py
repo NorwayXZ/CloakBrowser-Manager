@@ -20,7 +20,7 @@ import urllib.request
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from backend.runtime import server_port
+from backend.runtime import is_rosetta_translated, server_port
 
 GITHUB_REPO = "NorwayXZ/CloakBrowser-Manager"
 RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -75,13 +75,27 @@ def is_newer(latest: str | None, current: str | None) -> bool:
     return pad(latest_v) > pad(current_v)
 
 
-def asset_keyword(system: str | None = None, machine: str | None = None) -> str:
+def asset_keyword(
+    system: str | None = None,
+    machine: str | None = None,
+    *,
+    rosetta: bool | None = None,
+) -> str:
     """Which release asset fits this computer, e.g. "arm64.dmg"."""
-    system = system or sys.platform
-    machine = (machine or platform.machine()).lower()
-    if system == "win32":
+    resolved_system = system or sys.platform
+    if resolved_system == "win32":
         return "windows"
-    arch = "arm64" if machine in {"arm64", "aarch64"} else "x86_64"
+    raw_machine = (machine if machine is not None else platform.machine()).lower()
+    if raw_machine in {"arm64", "aarch64"}:
+        return "arm64.dmg"
+    # Self-heal Rosetta 2 x86_64 installations on Apple Silicon back to arm64.dmg
+    # while keeping genuine Intel Macs on x86_64.dmg.
+    is_rosetta = (
+        rosetta
+        if rosetta is not None
+        else (machine is None and resolved_system == "darwin" and is_rosetta_translated())
+    )
+    arch = "arm64" if is_rosetta else "x86_64"
     return f"{arch}.dmg"
 
 
@@ -151,12 +165,20 @@ def check_for_app_update(
     keyword: str | None = None,
 ) -> dict:
     """Compare the running app with the latest release and pick a download link."""
+    wanted = keyword or asset_keyword()
     release = (fetch or fetch_latest_release)()
     if not release:
-        return {"current": current, "latest": None, "newer": False, "download_url": None, "page_url": RELEASES_PAGE}
+        return {
+            "current": current,
+            "latest": None,
+            "newer": False,
+            "download_url": None,
+            "page_url": RELEASES_PAGE,
+            "asset_keyword": wanted,
+            "asset_matched": False,
+        }
     latest = str(release.get("tag_name") or "").lstrip("v") or None
     page = str(release.get("html_url") or RELEASES_PAGE)
-    wanted = keyword or asset_keyword()
     download = next(
         (
             str(asset.get("browser_download_url"))
@@ -171,6 +193,8 @@ def check_for_app_update(
         "newer": is_newer(latest, current),
         "download_url": download or page,
         "page_url": page,
+        "asset_keyword": wanted,
+        "asset_matched": download is not None,
     }
 
 

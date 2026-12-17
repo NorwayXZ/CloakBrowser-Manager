@@ -343,6 +343,10 @@ class StatusResponse(BaseModel):
     binary_version: str
     profiles_total: int
     host_os: HostOS
+    host_arch: str | None = None
+    rosetta: bool = False
+    webkit_ios_supported: bool | None = None
+    webkit_ios_reason: str | None = None
     runtime_mode: RuntimeMode
     viewer_mode: ViewerMode
     # This computer's screen, which profiles following it launch with.
@@ -361,6 +365,8 @@ class ManagerUpdateResponse(BaseModel):
     message: str
     log: list[str] = []
     download_url: str | None = None
+    asset_keyword: str | None = None
+    asset_matched: bool | None = None
 
 
 class BrowserUpdateResponse(BaseModel):

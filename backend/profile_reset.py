@@ -23,6 +23,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .runtime import detect_host_arch
+
 logger = logging.getLogger(__name__)
 
 # What happens to the profile's mail addresses and vault entries.
@@ -35,12 +37,34 @@ def _apple(device_id: str, chip: str, width: int, height: int, cores: int) -> di
     return {
         "id": device_id,
         "platform": "macos",
+        "arch": "arm64",
         "screen_width": width,
         "screen_height": height,
         "hardware_concurrency": cores,
         "device_memory": 8,
         "gpu_vendor": _APPLE_GPU_VENDOR,
         "gpu_renderer": f"ANGLE (Apple, ANGLE Metal Renderer: Apple {chip}, Unspecified Version)",
+    }
+
+
+def _intel_mac(
+    device_id: str,
+    width: int,
+    height: int,
+    cores: int,
+    gpu_vendor: str,
+    gpu_renderer: str,
+) -> dict[str, Any]:
+    return {
+        "id": device_id,
+        "platform": "macos",
+        "arch": "x86_64",
+        "screen_width": width,
+        "screen_height": height,
+        "hardware_concurrency": cores,
+        "device_memory": 8,
+        "gpu_vendor": gpu_vendor,
+        "gpu_renderer": gpu_renderer,
     }
 
 
@@ -118,6 +142,38 @@ DEVICE_PRESETS: tuple[dict[str, Any], ...] = (
     _apple("mac_studio_m4_max_2025", "M4 Max", 3840, 2160, 16),
     _apple("mac_studio_m3_ultra_2025", "M3 Ultra", 5120, 2880, 28),
     _apple("mac_pro_m2_ultra_2023", "M2 Ultra", 5120, 2880, 24),
+    _intel_mac(
+        "mba_13_intel_2020", 1440, 900, 8, "Google Inc. (Intel)",
+        "ANGLE (Intel Inc., ANGLE Metal Renderer: Intel(R) Iris(TM) Plus Graphics, Unspecified Version)",
+    ),
+    _intel_mac(
+        "mbp_13_intel_2020", 1440, 900, 8, "Google Inc. (Intel)",
+        "ANGLE (Intel Inc., ANGLE Metal Renderer: Intel(R) Iris(TM) Plus Graphics, Unspecified Version)",
+    ),
+    _intel_mac(
+        "mbp_16_intel_2019", 1792, 1120, 12, "Google Inc. (AMD)",
+        "ANGLE (ATI Technologies Inc., ANGLE Metal Renderer: AMD Radeon Pro 5300M, Unspecified Version)",
+    ),
+    _intel_mac(
+        "mbp_16_intel_i9_2019", 1792, 1120, 16, "Google Inc. (AMD)",
+        "ANGLE (ATI Technologies Inc., ANGLE Metal Renderer: AMD Radeon Pro 5500M, Unspecified Version)",
+    ),
+    _intel_mac(
+        "imac_27_intel_2020", 2560, 1440, 16, "Google Inc. (AMD)",
+        "ANGLE (ATI Technologies Inc., ANGLE Metal Renderer: AMD Radeon Pro 5500 XT, Unspecified Version)",
+    ),
+    _intel_mac(
+        "imac_21_intel_2019", 2048, 1152, 6, "Google Inc. (AMD)",
+        "ANGLE (ATI Technologies Inc., ANGLE Metal Renderer: AMD Radeon Pro 560X, Unspecified Version)",
+    ),
+    _intel_mac(
+        "mac_mini_intel_2018", 1920, 1080, 12, "Google Inc. (Intel)",
+        "ANGLE (Intel Inc., ANGLE Metal Renderer: Intel(R) UHD Graphics 630, Unspecified Version)",
+    ),
+    _intel_mac(
+        "mac_pro_intel_2019", 2560, 1440, 16, "Google Inc. (AMD)",
+        "ANGLE (ATI Technologies Inc., ANGLE Metal Renderer: AMD Radeon Pro 580X, Unspecified Version)",
+    ),
 )
 
 
@@ -136,7 +192,13 @@ def target_platform(profile: dict[str, Any], host_os: str | None) -> str:
     return "windows" if host_os == "windows" else "macos"
 
 
-def fresh_identity(profile: dict[str, Any], *, host_os: str | None, native: bool) -> dict[str, Any]:
+def fresh_identity(
+    profile: dict[str, Any],
+    *,
+    host_os: str | None,
+    native: bool,
+    host_arch: str | None = None,
+) -> dict[str, Any]:
     """The fields a reset writes: new seed and a different device of the same platform.
 
     ``native`` (system Chrome) shows the real machine, so like the editor the
@@ -147,6 +209,16 @@ def fresh_identity(profile: dict[str, Any], *, host_os: str | None, native: bool
         return _fresh_iphone(profile)
     platform = target_platform(profile, host_os)
     presets = [p for p in DEVICE_PRESETS if p["platform"] == platform]
+    if platform == "macos":
+        resolved_arch = (
+            detect_host_arch(host_arch)
+            if host_arch is not None
+            else (detect_host_arch() if host_os == "macos" else "arm64")
+        )
+        want_arch = "x86_64" if resolved_arch == "x86_64" else "arm64"
+        arch_presets = [p for p in presets if p.get("arch") == want_arch]
+        if arch_presets:
+            presets = arch_presets
     pool = [p for p in presets if p["id"] != profile.get("device_profile")] or presets
     device = secrets.choice(pool)
     fields: dict[str, Any] = {

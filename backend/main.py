@@ -78,7 +78,7 @@ from .proxy_geo import fetch_proxy_geo, suggested_locale, suggested_timezone
 from .ip_quality import check_ip_quality
 from .proxy_probe import probe_proxy
 from .request_guard import RequestGuardMiddleware
-from .runtime import server_port
+from .runtime import detect_host_arch, is_rosetta_translated, server_port, webkit_ios_support
 from .rfb import _RFB_MSG_SIZE, _build_server_cut_text, _filter_rfb_client_messages, _parse_kasmvnc_clipboard
 from .updater import UpdateError, update_from_git
 from .xray_runtime import is_xray_link, start_xray_proxy
@@ -670,7 +670,12 @@ def _profile_response(
             or (default_effective_version if default_effective_version is not None else get_effective_chromium_version())
         )
         setting_lookup = get_setting_fn if get_setting_fn is not None else db.get_setting
-        device = seed_device.load(setting_lookup, seed_ver, profile.get("fingerprint_seed")) or {}
+        device = seed_device.load(
+            setting_lookup,
+            seed_ver,
+            profile.get("fingerprint_seed"),
+            host_arch=detect_host_arch(),
+        ) or {}
         payload["seed_device"] = {
             "applies": True,
             "model": device.get("model"),
@@ -1175,6 +1180,7 @@ async def reset_profile(profile_id: str, req: ProfileResetRequest):
                 profile,
                 host_os=browser_mgr.runtime.host_os,
                 native=browser_mgr._browser_engine(profile) == "system_chrome",
+                host_arch=detect_host_arch(),
             )
             updated = db.update_profile(profile_id, **fields)
             db.clear_cookie_vault(profile_id)
@@ -1587,6 +1593,7 @@ async def get_app_update():
         "supported": _self_update_supported(),
         "current_version": current,
         "last_result": last_result,
+        "asset_keyword": desktop_app.asset_keyword(),
     }
 
 
@@ -3393,12 +3400,17 @@ async def profile_start_page(profile_id: str, request: Request):
 
 @app.get("/api/status", response_model=StatusResponse)
 async def get_system_status():
+    wk_supported, wk_reason = webkit_ios_support(host_os=browser_mgr.runtime.host_os)
     return StatusResponse(
         running_count=len(browser_mgr.running),
         app_version=desktop_app_version(),
         binary_version=get_effective_chromium_version(),
         profiles_total=db.count_profiles(),
         host_os=browser_mgr.runtime.host_os,
+        host_arch=detect_host_arch(),
+        rosetta=is_rosetta_translated(),
+        webkit_ios_supported=wk_supported,
+        webkit_ios_reason=wk_reason,
         runtime_mode=browser_mgr.runtime.runtime_mode,
         viewer_mode=browser_mgr.runtime.viewer_mode,
         host_screen=list(primary_screen_size() or []) or None,
@@ -3410,7 +3422,16 @@ async def get_system_status():
 async def update_manager():
     try:
         result = await asyncio.to_thread(update_from_git, PROJECT_ROOT)
-        return ManagerUpdateResponse(**result.__dict__)
+        payload = dict(result.__dict__)
+        if desktop_app.is_frozen():
+            kw = desktop_app.asset_keyword()
+            payload["asset_keyword"] = kw
+            dl = payload.get("download_url")
+            if isinstance(dl, str) and dl:
+                payload["asset_matched"] = kw.lower() in dl.lower()
+            elif payload.get("after") and desktop_app.is_newer(payload.get("after"), payload.get("before")):
+                payload["asset_matched"] = False
+        return ManagerUpdateResponse(**payload)
     except UpdateError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:

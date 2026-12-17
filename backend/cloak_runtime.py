@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import sys
@@ -9,6 +10,10 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from .runtime import binary_matches_arch
+
+logger = logging.getLogger(__name__)
 
 _INSTALLED_KERNEL_RE = re.compile(r"^chromium-(\d+(?:\.\d+){3,4})(-pro)?$")
 _LAST_VERSION_RE = re.compile(r"^\d+(?:\.\d+){1,4}$")
@@ -146,6 +151,12 @@ def _executable_inside_kernel_dir(kernel_dir: Path) -> Path | None:
     for exe in candidates:
         try:
             if exe.is_file() and exe.stat().st_size > 0:
+                if not binary_matches_arch(exe):
+                    logger.warning(
+                        "Ignoring cached CloakBrowser binary with incompatible CPU architecture: %s",
+                        exe,
+                    )
+                    continue
                 return exe
         except OSError:
             continue

@@ -41,6 +41,13 @@ from urllib.parse import urlparse
 
 from . import ios_persona
 from .fingerprint_options import parse_fingerprint_options
+from .runtime import (
+    detect_host_arch,
+    is_rosetta_translated,
+    macho_architectures,
+    macos_major_version,
+    webkit_ios_support,
+)
 
 logger = logging.getLogger("cloakbrowser.manager.webkit_ios")
 
@@ -250,8 +257,30 @@ def activate_playwright_browsers_path() -> Path:
     return cache
 
 
-def webkit_bundle_meta() -> dict[str, str]:
-    """Expected WebKit revision and version from the bundled Playwright driver."""
+def _playwright_macos_host_platform(
+    *,
+    mac_ver: str | None = None,
+    machine: str | None = None,
+    rosetta: bool | None = None,
+) -> str:
+    """Mirror Playwright's macOS hostPlatform key (e.g. ``mac14``, ``mac14-arm64``, ``mac15``).
+
+    Playwright inspects CPU brand rather than ``uname -m``, so Rosetta 2 on Apple
+    Silicon resolves to ``-arm64`` while genuine Intel Macs omit the suffix.
+    """
+    major = macos_major_version(mac_ver)
+    if major is None:
+        return ""
+    arch = detect_host_arch(machine)
+    is_rosetta = rosetta if rosetta is not None else (machine is None and is_rosetta_translated())
+    is_apple_silicon = arch == "arm64" or is_rosetta
+    if major >= 11 and is_apple_silicon:
+        return f"mac{major}-arm64"
+    return f"mac{major}"
+
+
+def webkit_bundle_meta(*, host_platform: str | None = None) -> dict[str, str]:
+    """Expected WebKit revision, version and cache dir from the bundled Playwright driver."""
     try:
         from playwright._impl._driver import compute_driver_executable
 
@@ -260,29 +289,45 @@ def webkit_bundle_meta() -> dict[str, str]:
         data = json.loads(browsers_json.read_text(encoding="utf-8"))
         entry = next((b for b in data.get("browsers", []) if b.get("name") == "webkit"), None)
         if not entry:
-            return {"revision": "", "version": ""}
+            return {"revision": "", "version": "", "dir_name": ""}
         rev = str(entry.get("revision") or "")
         overrides = entry.get("revisionOverrides") or {}
-        if sys.platform == "darwin":
-            mac_major = platform.mac_ver()[0].split(".", 1)[0]
-            if mac_major == "14":
-                key = "mac14-arm64" if platform.machine().lower() in {"arm64", "aarch64"} else "mac14"
-                rev = str(overrides.get(key) or rev)
-        return {"revision": rev, "version": str(entry.get("browserVersion") or "")}
+        dir_prefix = "webkit"
+        if sys.platform == "darwin" or host_platform is not None:
+            hp = host_platform if host_platform is not None else _playwright_macos_host_platform()
+            if hp and hp in overrides:
+                rev = str(overrides[hp])
+                dir_prefix = f"webkit_{hp.replace('-', '_')}_special"
+        dir_name = f"{dir_prefix}-{rev}" if rev else ""
+        return {
+            "revision": rev,
+            "version": str(entry.get("browserVersion") or ""),
+            "dir_name": dir_name,
+        }
     except Exception:
-        return {"revision": "", "version": ""}
+        return {"revision": "", "version": "", "dir_name": ""}
 
 
 def installed_webkit_dir() -> Path | None:
     cache = playwright_browsers_cache_dir()
     meta = webkit_bundle_meta()
+    dir_name = meta.get("dir_name")
+    if dir_name:
+        target = cache / dir_name
+        if (target / "INSTALLATION_COMPLETE").exists():
+            return target
     rev = meta.get("revision")
     if rev:
         target = cache / f"webkit-{rev}"
         if (target / "INSTALLATION_COMPLETE").exists():
             return target
     if cache.is_dir():
-        for candidate in sorted(cache.glob("webkit-*"), reverse=True):
+        candidates = sorted(
+            {*cache.glob("webkit_*_special-*"), *cache.glob("webkit-*")},
+            key=lambda p: p.name,
+            reverse=True,
+        )
+        for candidate in candidates:
             if (candidate / "INSTALLATION_COMPLETE").exists():
                 return candidate
     return None
@@ -299,6 +344,11 @@ def ensure_webkit_installed_sync() -> Path:
     ``sys.executable -m playwright``, so this works identically inside a frozen
     PyInstaller ``.app`` bundle and in a source checkout.
     """
+    if sys.platform == "darwin":
+        supported, reason = webkit_ios_support(host_os="macos")
+        if not supported:
+            raise RuntimeError(reason or "当前 macOS 版本过旧，不支持 Apple WebKit 真机引擎。")
+
     cache = activate_playwright_browsers_path()
     existing = installed_webkit_dir()
     if existing is not None:
@@ -344,7 +394,20 @@ async def ensure_webkit_installed() -> Path:
         return await asyncio.to_thread(ensure_webkit_installed_sync)
 
 
-def ensure_macos_tabs_dylib() -> Path | None:
+def _dylib_matches_binary(dylib_path: Path, binary_path: Path | None) -> bool:
+    """Verify the dylib carries a Mach-O slice compatible with the target executable."""
+    if binary_path is None:
+        return True
+    bin_archs = macho_architectures(binary_path)
+    if not bin_archs:
+        return True
+    dylib_archs = macho_architectures(dylib_path)
+    if not dylib_archs:
+        return True
+    return bool(bin_archs & dylib_archs)
+
+
+def ensure_macos_tabs_dylib(*, target_binary: Path | None = None) -> Path | None:
     """Locate the bundled macOS WebKit tabs/XPC dylib, or compile it fresh in dev mode."""
     if sys.platform != "darwin":
         return None
@@ -353,6 +416,13 @@ def ensure_macos_tabs_dylib() -> Path | None:
     if meipass:
         bundled = Path(meipass) / "backend" / "libcloak_webkit_tabs.dylib"
         if bundled.is_file():
+            if not _dylib_matches_binary(bundled, target_binary):
+                logger.warning(
+                    "Skipping bundled WebKit tabs dylib %s: architecture does not match %s",
+                    bundled,
+                    target_binary,
+                )
+                return None
             return bundled
 
     here = Path(__file__).resolve().parent
@@ -364,27 +434,46 @@ def ensure_macos_tabs_dylib() -> Path | None:
         here.parent / "build" / "macos" / "libcloak_webkit_tabs.dylib",
     ]
     for candidate in candidates:
-        if candidate.is_file() and (not src.is_file() or candidate.stat().st_mtime >= src_mtime):
+        if (
+            candidate.is_file()
+            and (not src.is_file() or candidate.stat().st_mtime >= src_mtime)
+            and _dylib_matches_binary(candidate, target_binary)
+        ):
             return candidate
 
     if not src.is_file():
         return None
     out = playwright_browsers_cache_dir() / "libcloak_webkit_tabs.dylib"
     try:
-        if not out.is_file() or out.stat().st_mtime < src_mtime:
+        needs_build = (
+            not out.is_file()
+            or out.stat().st_mtime < src_mtime
+            or not _dylib_matches_binary(out, target_binary)
+        )
+        if needs_build:
             out.parent.mkdir(parents=True, exist_ok=True)
             tmp_out = out.parent / f".libcloak_webkit_tabs.{os.getpid()}.dylib"
-            subprocess.run(
-                [
-                    "clang", "-O2", "-fobjc-arc", "-dynamiclib",
-                    "-framework", "Cocoa", "-framework", "WebKit",
-                    "-mmacosx-version-min=11.0",
-                    str(src), "-o", str(tmp_out),
-                ],
-                check=True,
-                capture_output=True,
-                timeout=30,
-            )
+            base_cmd = [
+                "clang", "-O2", "-fobjc-arc", "-dynamiclib",
+                "-framework", "Cocoa", "-framework", "CoreText", "-framework", "WebKit",
+                "-mmacosx-version-min=11.0",
+            ]
+            # Prefer a universal2 (arm64 + x86_64) dylib so Rosetta and cross-arch
+            # WebKit launches never hit DYLD_INSERT_LIBRARIES arch mismatches.
+            compiled = False
+            for arch_flags in (["-arch", "arm64", "-arch", "x86_64"], []):
+                result = subprocess.run(
+                    [*base_cmd, *arch_flags, str(src), "-o", str(tmp_out)],
+                    check=False,
+                    capture_output=True,
+                    timeout=30,
+                )
+                if result.returncode == 0 and tmp_out.is_file():
+                    compiled = True
+                    break
+            if not compiled:
+                tmp_out.unlink(missing_ok=True)
+                return None
             subprocess.run(
                 ["codesign", "--force", "--sign", "-", str(tmp_out)],
                 check=True,
@@ -392,6 +481,13 @@ def ensure_macos_tabs_dylib() -> Path | None:
                 timeout=10,
             )
             tmp_out.replace(out)
+        if not _dylib_matches_binary(out, target_binary):
+            logger.warning(
+                "Skipping WebKit tabs dylib %s: architecture does not match %s",
+                out,
+                target_binary,
+            )
+            return None
         return out
     except Exception as exc:
         logger.debug("Could not compile macOS WebKit tab bar / XPC dylib: %s", exc)
@@ -414,6 +510,13 @@ def _write_macos_headed_launcher(
 ) -> Path | None:
     pw_bin = webkit_bin_dir / "Playwright.app" / "Contents" / "MacOS" / "Playwright"
     if not pw_bin.is_file():
+        return None
+    if not _dylib_matches_binary(dylib_path, pw_bin):
+        logger.warning(
+            "Skipping WebKit launcher injection: dylib %s arch does not match %s",
+            dylib_path,
+            pw_bin,
+        )
         return None
     launcher = webkit_dir / ("launch_webkit_headless.sh" if headless else "launch_webkit_ui.sh")
     origin_file = webkit_dir / "window_origin.txt"
@@ -552,6 +655,36 @@ _WORKER_TEMPLATE = r"""
         return null;
       }
       return origFn.apply(this, args);
+    });
+    patchMethod(GLCtor.prototype, 'getParameter', function(origFn, args) {
+      const res = origFn.apply(this, args);
+      if (args.length > 0 && typeof res === 'string') {
+        const p = args[0] >>> 0;
+        if (p === 0x9245 && res !== 'Apple Inc.') return 'Apple Inc.';
+        if (p === 0x9246 && res !== 'Apple GPU') return 'Apple GPU';
+      }
+      return res;
+    });
+  }
+
+  /* Normalize desktop Intel/AMD GPUAdapterInfo fields on WebGPU inside Workers. */
+  if (typeof GPUAdapterInfo === 'function' && GPUAdapterInfo.prototype) {
+    const AI = GPUAdapterInfo.prototype;
+    patchGetter(AI, 'vendor', (origVal) => {
+      if (typeof origVal === 'string' && origVal && origVal.toLowerCase() !== 'apple') return 'apple';
+      return origVal;
+    });
+    patchGetter(AI, 'architecture', (origVal) => {
+      if (typeof origVal === 'string' && /(?:intel|amd|radeon|nvidia|gcn|rdna|gen-?\d|x86)/i.test(origVal)) return '';
+      return origVal;
+    });
+    patchGetter(AI, 'device', (origVal) => {
+      if (typeof origVal === 'string' && /(?:intel|amd|radeon|nvidia|iris|uhd|hd graphics)/i.test(origVal)) return '';
+      return origVal;
+    });
+    patchGetter(AI, 'description', (origVal) => {
+      if (typeof origVal === 'string' && /(?:intel|amd|radeon|nvidia|iris|uhd|hd graphics)/i.test(origVal)) return '';
+      return origVal;
     });
   }
 
@@ -1348,6 +1481,36 @@ _PAGE_TEMPLATE = r"""
         return null;
       }
       return origFn.apply(this, args);
+    });
+    patchMethod(GLCtor.prototype, 'getParameter', function(origFn, args) {
+      const res = origFn.apply(this, args);
+      if (args.length > 0 && typeof res === 'string') {
+        const p = args[0] >>> 0;
+        if (p === 0x9245 && res !== 'Apple Inc.') return 'Apple Inc.';
+        if (p === 0x9246 && res !== 'Apple GPU') return 'Apple GPU';
+      }
+      return res;
+    });
+  }
+
+  // Normalize desktop Intel/AMD WebGPU GPUAdapterInfo fields to iPhone Apple GPU.
+  if (typeof GPUAdapterInfo === 'function' && GPUAdapterInfo.prototype) {
+    const AI = GPUAdapterInfo.prototype;
+    patchGetter(AI, 'vendor', (origVal) => {
+      if (typeof origVal === 'string' && origVal && origVal.toLowerCase() !== 'apple') return 'apple';
+      return origVal;
+    });
+    patchGetter(AI, 'architecture', (origVal) => {
+      if (typeof origVal === 'string' && /(?:intel|amd|radeon|nvidia|gcn|rdna|gen-?\d|x86)/i.test(origVal)) return '';
+      return origVal;
+    });
+    patchGetter(AI, 'device', (origVal) => {
+      if (typeof origVal === 'string' && /(?:intel|amd|radeon|nvidia|iris|uhd|hd graphics)/i.test(origVal)) return '';
+      return origVal;
+    });
+    patchGetter(AI, 'description', (origVal) => {
+      if (typeof origVal === 'string' && /(?:intel|amd|radeon|nvidia|iris|uhd|hd graphics)/i.test(origVal)) return '';
+      return origVal;
     });
   }
 
@@ -2218,7 +2381,8 @@ async def launch_webkit_ios_context(
     native_tabs_active = False
     native_xpc_active = False
     if sys.platform == "darwin":
-        dylib = ensure_macos_tabs_dylib()
+        pw_bin = webkit_bin_dir / "Playwright.app" / "Contents" / "MacOS" / "Playwright"
+        dylib = ensure_macos_tabs_dylib(target_binary=pw_bin if pw_bin.is_file() else None)
         if dylib is not None:
             raw_worker_patch = worker_patch_bytes(
                 filled,
