@@ -1010,6 +1010,42 @@ def analyze_fingerprint(
             )
 
     webgl = graphics.get("webgl") if isinstance(graphics.get("webgl"), dict) else {}
+    webgl_vendor = str(webgl.get("vendor") or "")
+    webgl_renderer = str(webgl.get("renderer") or "")
+    if expected_platform == "macos" and ua_data and webgl_renderer:
+        ua_high = ua_data.get("highEntropy") if isinstance(ua_data.get("highEntropy"), dict) else {}
+        ch_arch = str(ua_high.get("architecture") or "").strip().lower()
+        if ch_arch == "x86" and re.search(r"Apple\s+M\d", webgl_renderer, re.I):
+            _add_issue(
+                issues,
+                severity="error",
+                signal="macos.arch_gpu_mismatch",
+                scope="main",
+                expected="Intel/AMD GPU matching x86 architecture",
+                actual={"architecture": ch_arch, "renderer": webgl_renderer},
+                message="UA-CH 架构为 x86（Intel），但 WebGL 渲染器暴露了 Apple M 系列芯片，架构与显卡存在矛盾。",
+            )
+        elif ch_arch == "arm" and re.search(r"\b(?:Intel|AMD|Radeon|ATI)\b", webgl_renderer, re.I):
+            _add_issue(
+                issues,
+                severity="error",
+                signal="macos.arch_gpu_mismatch",
+                scope="main",
+                expected="Apple Silicon GPU matching arm architecture",
+                actual={"architecture": ch_arch, "renderer": webgl_renderer},
+                message="UA-CH 架构为 arm（Apple Silicon），但 WebGL 渲染器暴露了 Intel/AMD 显卡，架构与显卡存在矛盾。",
+            )
+    if expected_platform == "ios" and (webgl_vendor or webgl_renderer):
+        if re.search(r"\b(?:Intel|AMD|Radeon|ATI|NVIDIA)\b", f"{webgl_vendor} {webgl_renderer}", re.I):
+            _add_issue(
+                issues,
+                severity="error",
+                signal="ios.desktop_gpu_leak",
+                scope="main",
+                expected="Apple Inc. / Apple GPU",
+                actual={"vendor": webgl_vendor, "renderer": webgl_renderer},
+                message="iPhone 环境暴露了桌面端 Intel/AMD/NVIDIA 显卡信息，容易被识别为桌面伪装。",
+            )
     if expected_gpu_vendor and webgl.get("vendor") and str(expected_gpu_vendor).lower() not in str(webgl.get("vendor")).lower():
         _add_issue(
             issues,

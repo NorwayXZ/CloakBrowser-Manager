@@ -272,7 +272,7 @@ def test_fresh_identity_native_engine_clears_spoofed_hardware():
 
 def test_device_presets_match_the_editor_list():
     text = EDITOR_PRESETS.read_text(encoding="utf-8")
-    editor_ids = set(re.findall(r'(?:appleProfile|windowsProfile)\(\s*"([a-z0-9_]+)"', text))
+    editor_ids = set(re.findall(r'(?:appleProfile|intelMacProfile|windowsProfile)\(\s*"([a-z0-9_]+)"', text))
     assert editor_ids, "editor presets not found"
     assert {d["id"] for d in profile_reset.DEVICE_PRESETS} == editor_ids
 

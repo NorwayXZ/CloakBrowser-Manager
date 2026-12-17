@@ -30,6 +30,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from .runtime import binary_matches_arch
+
 logger = logging.getLogger("cloakbrowser.manager.xray")
 
 XRAY_SCHEMES = frozenset({"ss", "vmess", "vless", "trojan"})
@@ -467,6 +469,12 @@ def _candidate_binary_paths(data_dir: Path) -> list[Path]:
 def find_xray_binary(data_dir: Path) -> Path | None:
     for candidate in _candidate_binary_paths(data_dir):
         if candidate.is_file():
+            if not binary_matches_arch(candidate):
+                logger.warning(
+                    "Ignoring Xray binary with incompatible CPU architecture: %s",
+                    candidate,
+                )
+                continue
             return candidate
     return None
 

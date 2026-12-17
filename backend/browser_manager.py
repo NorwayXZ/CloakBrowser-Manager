@@ -61,7 +61,15 @@ from .proxy_probe import probe_proxy
 _REAL_FETCH_PROXY_GEO = fetch_proxy_geo
 from .database import validate_profile_route
 from .proxy_bridge import HttpProxyBridge, Socks5ProxySwitch
-from .runtime import RuntimeConfig, resolve_runtime, server_port
+from .runtime import (
+    RuntimeConfig,
+    detect_host_arch,
+    is_rosetta_translated,
+    macos_major_version,
+    resolve_runtime,
+    server_port,
+    webkit_ios_support,
+)
 from .session_keeper import (
     profile_files_open,
     remove_session_keeper_extension,
@@ -1852,6 +1860,33 @@ async def _open_native_start_page(
         logger.warning("Could not open native start page for %s: %s", profile_id, exc)
 
 
+def _host_macos_ua_ch_arch() -> str:
+    return "x86" if detect_host_arch() == "x86_64" else "arm"
+
+
+def _host_macos_platform_version() -> str:
+    major = macos_major_version()
+    return f"{major}.0.0" if major is not None else "15.0.0"
+
+
+_MACOS_GPU_FORBIDDEN_RE = re.compile(
+    r"(?:direct3d|d3d11|d3d9|nvidia|geforce|quadro|\brtx\b|\bgtx\b|qualcomm|adreno|swiftshader|llvmpipe|mesa|virgl)",
+    re.I,
+)
+_MACOS_GPU_VENDOR_ALLOWED_RE = re.compile(r"(?:apple|intel|amd|ati)", re.I)
+_MACOS_GPU_RENDERER_ALLOWED_RE = re.compile(r"(?:apple|intel|amd|ati|radeon)", re.I)
+
+
+def _is_valid_macos_gpu(vendor: str, renderer: str) -> bool:
+    if vendor:
+        if _MACOS_GPU_FORBIDDEN_RE.search(vendor) or not _MACOS_GPU_VENDOR_ALLOWED_RE.search(vendor):
+            return False
+    if renderer:
+        if _MACOS_GPU_FORBIDDEN_RE.search(renderer) or not _MACOS_GPU_RENDERER_ALLOWED_RE.search(renderer):
+            return False
+    return True
+
+
 def _build_worker_fingerprint_patch(payload: dict[str, Any]) -> str:
     """Patch locale/timezone surfaces inside classic dedicated workers."""
     return r"""
@@ -1917,6 +1952,8 @@ def _build_worker_fingerprint_patch(payload: dict[str, Any]) -> str:
                     version: brand.brand === 'Not:A-Brand' ? '99.0.0.0' : full,
                 }));
                 const platform = clientHintsPlatform();
+                const macosArch = cfg.macos_arch || 'arm';
+                const macosPlatformVersion = cfg.macos_platform_version || '15.0.0';
                 return {
                     brands,
                     mobile: false,
@@ -1926,10 +1963,10 @@ def _build_worker_fingerprint_patch(payload: dict[str, Any]) -> str:
                             brands,
                             mobile: false,
                             platform,
-                            architecture: platform === 'macOS' ? 'arm' : 'x86',
+                            architecture: platform === 'macOS' ? macosArch : 'x86',
                             bitness: '64',
                             model: '',
-                            platformVersion: platform === 'macOS' ? '15.0.0' : '10.0.0',
+                            platformVersion: platform === 'macOS' ? macosPlatformVersion : '10.0.0',
                             uaFullVersion: full,
                             fullVersionList,
                             wow64: false,
@@ -2194,6 +2231,8 @@ def _build_fingerprint_init_script(
         "languages": languages,
         "timezone": timezone,
         "platform": platform,
+        "macos_arch": _host_macos_ua_ch_arch(),
+        "macos_platform_version": _host_macos_platform_version(),
     }
     worker_patch = _build_worker_fingerprint_patch(payload)
     secret = hashlib.sha256(f"{locale}:{timezone}:{platform}:{time.monotonic_ns()}".encode("utf-8")).hexdigest()[:32]
@@ -2286,6 +2325,8 @@ def _build_fingerprint_init_script(
                     version: brand.brand === 'Not:A-Brand' ? '99.0.0.0' : full,
                 }}));
                 const platform = clientHintsPlatform();
+                const macosArch = cfg.macos_arch || 'arm';
+                const macosPlatformVersion = cfg.macos_platform_version || '15.0.0';
                 return {{
                     brands,
                     mobile: false,
@@ -2295,10 +2336,10 @@ def _build_fingerprint_init_script(
                             brands,
                             mobile: false,
                             platform,
-                            architecture: platform === 'macOS' ? 'arm' : 'x86',
+                            architecture: platform === 'macOS' ? macosArch : 'x86',
                             bitness: '64',
                             model: '',
-                            platformVersion: platform === 'macOS' ? '15.0.0' : '10.0.0',
+                            platformVersion: platform === 'macOS' ? macosPlatformVersion : '10.0.0',
                             uaFullVersion: full,
                             fullVersionList,
                             wow64: false,
@@ -3024,11 +3065,28 @@ class BrowserManager:
                         "建议将浏览器切换为「Apple WebKit（苹果原生 Safari 真机引擎 · 不占名额）」。"
                     ),
                 })
+            else:
+                wk_supported, wk_reason = webkit_ios_support(host_os=host)
+                if not wk_supported:
+                    issues.append({
+                        "severity": "error",
+                        "code": "webkit_needs_macos_14",
+                        "message": wk_reason or "当前 macOS 版本过旧，Apple WebKit 真机引擎需要 macOS 14（Sonoma）及以上系统。",
+                    })
         elif host in {"macos", "windows"} and platform and platform != host:
             issues.append({
                 "severity": "error",
                 "code": "host_platform_mismatch",
                 "message": f"当前电脑是 {host}，不能启动 {platform or '未设置'} 设备画像。请在编辑页选择本机平台画像。",
+            })
+        if host == "macos" and is_rosetta_translated():
+            issues.append({
+                "severity": "warning",
+                "code": "macos_rosetta_mismatch",
+                "message": (
+                    "当前正在 Apple Silicon 芯片上通过 Rosetta 2 运行 Intel 版应用，"
+                    "建议改用原生 Apple Silicon（arm64）安装包以获得最佳性能与指纹一致性。"
+                ),
             })
         if self.runtime.runtime_mode == "native" and profile.get("headless"):
             issues.append({
@@ -3086,13 +3144,10 @@ class BrowserManager:
 
         vendor = str(profile.get("gpu_vendor") or "")
         renderer = str(profile.get("gpu_renderer") or "")
-        if platform == "macos" and (
-            (vendor and "apple" not in vendor.lower())
-            or (renderer and "apple" not in renderer.lower())
-        ):
+        if platform == "macos" and not _is_valid_macos_gpu(vendor, renderer):
             issues.append({
                 "severity": "error", "code": "gpu_platform_mismatch",
-                "message": "macOS 画像的 GPU 厂商/渲染器不是 Apple，和平台不一致。",
+                "message": "macOS 画像的 GPU 厂商/渲染器必须是 Apple、Intel 或 AMD 的 macOS Metal/OpenGL 显卡，不能使用 Windows Direct3D 或 NVIDIA 渲染器。",
             })
         if platform == ios_persona.PLATFORM and (
             (vendor and vendor != ios_persona.GPU_VENDOR) or (renderer and renderer != ios_persona.GPU_RENDERER)
@@ -4610,6 +4665,7 @@ class BrowserManager:
             updated_profile,
             host_os=self.runtime.host_os,
             native=self._browser_engine(updated_profile) == "system_chrome",
+            host_arch=detect_host_arch(),
         )
         updated_profile.update(fresh_fields)
         db_fields = {
@@ -5122,7 +5178,13 @@ class BrowserManager:
                     from . import database as db
 
                     seed_kv = running.kernel_version or self._resolve_profile_kernel(profile)[2]
-                    seed_device.save(db.set_setting, seed_kv, profile.get("fingerprint_seed"), device)
+                    seed_device.save(
+                        db.set_setting,
+                        seed_kv,
+                        profile.get("fingerprint_seed"),
+                        device,
+                        host_arch=detect_host_arch(),
+                    )
                 except Exception as exc:
                     logger.debug("Could not store the seed device for %s: %s", profile_id, exc)
         return report

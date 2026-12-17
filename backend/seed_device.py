@@ -1,11 +1,11 @@
-"""The Apple device a macOS profile really presents, learned from its reports.
+"""The Mac device a macOS profile really presents, learned from its reports.
 
-On a Mac the kernel derives one whole Apple Silicon identity (GPU, cores,
-memory) from the profile's seed and ignores the device template picked in the
-panel, so a profile labelled "Mac Pro M2 Ultra" showed sites an M4 Pro. The
-Manager cannot compute that mapping, so it records what a profile's own
-fingerprint report saw and shows that instead. The identity is fixed for a
-kernel version and seed, which is the cache key.
+On a Mac the kernel derives one whole Mac identity (GPU, cores, memory) from
+the profile's seed and ignores the device template picked in the panel, so a
+profile labelled "Mac Pro M2 Ultra" showed sites an M4 Pro. The Manager cannot
+compute that mapping, so it records what a profile's own fingerprint report saw
+and shows that instead. The identity is fixed for a kernel version, host arch
+and seed, which form the cache key.
 """
 
 from __future__ import annotations
@@ -14,8 +14,44 @@ import json
 import re
 from typing import Any, Callable
 
+from .runtime import detect_host_arch
+
 KEY = "seed_device:{kernel}:{seed}"
+ARCH_KEY = "seed_device:{arch}:{kernel}:{seed}"
 _APPLE_GPU_RE = re.compile(r"Apple (M\d+(?: (?:Pro|Max|Ultra))?)")
+_INTEL_GPU_RE = re.compile(
+    r"(Intel(?:\(R\))?\s+(?:Iris(?:\(TM\)|\(R\))?\s+(?:Plus|Pro)|Iris(?:\(TM\)|\(R\))?|UHD|HD)\s+Graphics(?:\s+[A-Za-z0-9]+)?)",
+    re.I,
+)
+_AMD_GPU_RE = re.compile(
+    r"(AMD\s+Radeon(?:\s+Pro)?(?:\s+[A-Za-z0-9]+(?:\s+(?:XT|Pro|Vega\s+\d+))?)?)",
+    re.I,
+)
+
+
+def _clean_gpu_model(raw: str) -> str:
+    cleaned = re.sub(r"\((?:R|TM)\)", "", raw, flags=re.I)
+    return " ".join(cleaned.split())
+
+
+def _extract_gpu_model(renderer: str) -> str | None:
+    apple_match = _APPLE_GPU_RE.search(renderer)
+    if apple_match:
+        return f"Apple {apple_match.group(1)}"
+    amd_match = _AMD_GPU_RE.search(renderer)
+    if amd_match:
+        return _clean_gpu_model(amd_match.group(1))
+    intel_match = _INTEL_GPU_RE.search(renderer)
+    if intel_match:
+        return _clean_gpu_model(intel_match.group(1))
+    return None
+
+
+def _cache_key(kernel: str, seed: Any, host_arch: str | None = None) -> str:
+    arch = detect_host_arch(host_arch)
+    if arch == "x86_64":
+        return ARCH_KEY.format(arch=arch, kernel=kernel, seed=seed)
+    return KEY.format(kernel=kernel, seed=seed)
 
 
 def applies(*, host_os: str, platform: str | None, engine: str) -> bool:
@@ -30,38 +66,51 @@ def from_report(raw: dict[str, Any]) -> dict[str, Any] | None:
     graphics = main.get("graphics") if isinstance(main.get("graphics"), dict) else {}
     webgl = graphics.get("webgl") if isinstance(graphics.get("webgl"), dict) else {}
     renderer = str(webgl.get("renderer") or "")
-    match = _APPLE_GPU_RE.search(renderer)
+    model = _extract_gpu_model(renderer)
     cores = navigator.get("hardwareConcurrency")
     memory = navigator.get("deviceMemory")
-    if not match and not isinstance(cores, int):
+    if not model and not isinstance(cores, int):
         return None
     return {
-        "model": f"Apple {match.group(1)}" if match else None,
+        "model": model,
         "cores": cores if isinstance(cores, int) else None,
         "memory_gb": memory if isinstance(memory, (int, float)) else None,
     }
 
 
-def save(set_setting: Callable[[str, str], None], kernel: str | None, seed: Any, device: dict[str, Any]) -> None:
+def save(
+    set_setting: Callable[[str, str], None],
+    kernel: str | None,
+    seed: Any,
+    device: dict[str, Any],
+    *,
+    host_arch: str | None = None,
+) -> None:
     if kernel and seed is not None:
-        set_setting(KEY.format(kernel=kernel, seed=seed), json.dumps(device))
+        set_setting(_cache_key(kernel, seed, host_arch), json.dumps(device))
 
 
-def load(get_setting: Callable[[str], str | None], kernel: str | None, seed: Any) -> dict[str, Any] | None:
+def load(
+    get_setting: Callable[[str], str | None],
+    kernel: str | None,
+    seed: Any,
+    *,
+    host_arch: str | None = None,
+) -> dict[str, Any] | None:
     if not kernel or seed is None:
         return None
     try:
-        data = json.loads(get_setting(KEY.format(kernel=kernel, seed=seed)) or "null")
+        data = json.loads(get_setting(_cache_key(kernel, seed, host_arch)) or "null")
     except ValueError:
         return None
     return data if isinstance(data, dict) else None
 
 
 def describe(device: dict[str, Any] | None) -> str | None:
-    """"Apple M4 Pro · 14 核 · 32 GB" for display."""
+    """"Apple M4 Pro · 14 核 · 32 GB" or "AMD Radeon Pro 5500M · 16 核 · 8 GB" for display."""
     if not device:
         return None
-    parts = [device.get("model") or "Apple 芯片"]
+    parts = [device.get("model") or "Mac 芯片"]
     if device.get("cores"):
         parts.append(f"{device['cores']} 核")
     if device.get("memory_gb"):
