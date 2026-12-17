@@ -26,6 +26,7 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
+RestartApplications=no
 
 [Languages]
 ; Simplified Chinese is not bundled with every Inno Setup 6 install; build-installer.ps1
@@ -37,6 +38,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+
+[InstallDelete]
+; Clear previous PyInstaller _internal bundle files on upgrade so old .dist-info
+; or binary artifacts never mix with the new release. User profile data lives in
+; %LOCALAPPDATA%\CloakBrowser Manager (outside {app}) and is never touched.
+Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

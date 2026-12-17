@@ -56,7 +56,7 @@ done
 iconutil -c icns "$ICONSET" -o "$BUILD/AppIcon.icns"
 
 echo "[build] webkit titlebar tabs dylib"
-clang -O2 -fobjc-arc -dynamiclib -framework Cocoa -framework WebKit -mmacosx-version-min=11.0 \
+clang -O2 -fobjc-arc -dynamiclib -arch "$ARCH" -framework Cocoa -framework WebKit -mmacosx-version-min=11.0 \
     "$HERE/webkit_tabs.m" -o "$BUILD/libcloak_webkit_tabs.dylib"
 codesign --force --sign - "$BUILD/libcloak_webkit_tabs.dylib"
 

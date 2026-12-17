@@ -29,8 +29,13 @@ $Commit = (git -C $Root rev-parse --short HEAD)
 Write-Host "[build] version $Version build $BuildNumber ($Commit)"
 
 New-Item -ItemType Directory -Force -Path $Build | Out-Null
-@{ version = $Version; build = "$BuildNumber"; commit = "$Commit" } |
-    ConvertTo-Json -Compress | Set-Content -Encoding utf8 (Join-Path $Build "app_version.json")
+$VersionJson = @{ version = $Version; build = "$BuildNumber"; commit = "$Commit" } | ConvertTo-Json -Compress
+# Write UTF-8 without BOM so Python's json.loads(..., encoding="utf-8") works under both powershell.exe 5.1 and pwsh 7+.
+[System.IO.File]::WriteAllText(
+    (Join-Path $Build "app_version.json"),
+    "$VersionJson`n",
+    [System.Text.UTF8Encoding]::new($false)
+)
 
 Write-Host "[build] frontend"
 Push-Location (Join-Path $Root "frontend")
@@ -77,13 +82,18 @@ if (-not $Iscc) {
 }
 if (-not $Iscc) { throw "Inno Setup 6 (ISCC.exe) not found. Install it from https://jrsoftware.org/isinfo.php" }
 $IsccArgs = @()
+$BundledChineseIsl = Join-Path (Split-Path -Parent $Iscc) "Languages\ChineseSimplified.isl"
 $ChineseIsl = Join-Path $Build "ChineseSimplified.isl"
-try {
-    Invoke-WebRequest -UseBasicParsing -OutFile $ChineseIsl `
-        "https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/ChineseSimplified.isl"
-    $IsccArgs += "/DChineseIsl=$ChineseIsl"
-} catch {
-    Write-Warning "Simplified Chinese installer translation unavailable; building an English installer"
+if (Test-Path $BundledChineseIsl) {
+    $IsccArgs += "/DChineseIsl=$BundledChineseIsl"
+} else {
+    try {
+        Invoke-WebRequest -UseBasicParsing -OutFile $ChineseIsl `
+            "https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/ChineseSimplified.isl"
+        $IsccArgs += "/DChineseIsl=$ChineseIsl"
+    } catch {
+        Write-Warning "Simplified Chinese installer translation unavailable; building an English installer"
+    }
 }
 $BaseArgs = @(
     "/Q",

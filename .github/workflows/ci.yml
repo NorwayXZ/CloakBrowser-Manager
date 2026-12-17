@@ -8,6 +8,10 @@ on:
   # unless they pass.
   workflow_call:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
+
 jobs:
   backend:
     strategy:
@@ -22,7 +26,7 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: backend/requirements.txt
-      - run: python -m pip install -r backend/requirements.txt pytest pytest-asyncio
+      - run: python -m pip install -q --disable-pip-version-check -r backend/requirements.txt pytest pytest-asyncio
       - run: python -m pytest backend/tests -q
       - name: Agent end-to-end (real Manager, HTTP MCP, no browser)
         # The Linux Manager only starts inside the Docker image (KasmVNC), so this

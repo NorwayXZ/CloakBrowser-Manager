@@ -14,6 +14,7 @@ hiddenimports = (
     + collect_submodules("uvicorn")
     + collect_submodules("cloakbrowser")
     + collect_submodules("pystray")
+    + collect_submodules("tzdata")
 )
 
 datas = [
@@ -22,8 +23,23 @@ datas = [
     (str(BUILD_DIR / "app_version.json"), "."),
     (str(BUILD_DIR / "app_icon.png"), "."),
 ]
-datas += collect_data_files("cloakbrowser")
-for package in ("cloakbrowser", "playwright", "fastapi", "uvicorn", "pydantic", "geoip2", "maxminddb"):
+for data_package in ("cloakbrowser", "certifi", "tzdata"):
+    datas += collect_data_files(data_package)
+for package in (
+    "cloakbrowser",
+    "playwright",
+    "fastapi",
+    "uvicorn",
+    "pydantic",
+    "geoip2",
+    "maxminddb",
+    "certifi",
+    "cryptography",
+    "httpx",
+    "mcp",
+    "websockets",
+    "tzdata",
+):
     datas += copy_metadata(package)
 
 a = Analysis(
@@ -31,7 +47,16 @@ a = Analysis(
     pathex=[str(ROOT)],
     datas=datas,
     hiddenimports=hiddenimports,
-    excludes=["tkinter", "pytest"],
+    excludes=[
+        "tkinter",
+        "pytest",
+        "AppKit",
+        "Cocoa",
+        "Foundation",
+        "PyObjCTools",
+        "WebKit",
+        "objc",
+    ],
     noarchive=False,
 )
 pyz = PYZ(a.pure)
