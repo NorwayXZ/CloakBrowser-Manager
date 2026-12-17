@@ -56,9 +56,26 @@ done
 iconutil -c icns "$ICONSET" -o "$BUILD/AppIcon.icns"
 
 echo "[build] webkit titlebar tabs dylib"
-clang -O2 -fobjc-arc -dynamiclib -arch "$ARCH" -framework Cocoa -framework WebKit -mmacosx-version-min=11.0 \
-    "$HERE/webkit_tabs.m" -o "$BUILD/libcloak_webkit_tabs.dylib"
-codesign --force --sign - "$BUILD/libcloak_webkit_tabs.dylib"
+DYLIB="$BUILD/libcloak_webkit_tabs.dylib"
+rm -f "$DYLIB"
+if ! clang -O2 -fobjc-arc -dynamiclib \
+    -arch arm64 -arch x86_64 \
+    -framework Cocoa -framework WebKit -framework CoreText \
+    -mmacosx-version-min=11.0 \
+    "$HERE/webkit_tabs.m" -o "$DYLIB"; then
+    echo "[build] universal dylib build failed; falling back to host arch ($ARCH)" >&2
+    clang -O2 -fobjc-arc -dynamiclib \
+        -arch "$ARCH" \
+        -framework Cocoa -framework WebKit -framework CoreText \
+        -mmacosx-version-min=11.0 \
+        "$HERE/webkit_tabs.m" -o "$DYLIB"
+fi
+lipo -info "$DYLIB"
+lipo -archs "$DYLIB" | grep -qw "$ARCH" || {
+    echo "[error] $DYLIB is missing required $ARCH slice" >&2
+    exit 1
+}
+codesign --force --sign - "$DYLIB"
 
 echo "[build] app bundle"
 "$VENV/bin/python" -m PyInstaller --noconfirm --clean \

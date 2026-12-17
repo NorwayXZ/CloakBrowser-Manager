@@ -24,8 +24,13 @@ datas = [
     (str(ROOT / "docs" / "AGENT.md"), "docs"),
     (str(BUILD_DIR / "app_version.json"), "."),
 ]
-if (BUILD_DIR / "libcloak_webkit_tabs.dylib").is_file():
-    datas.append((str(BUILD_DIR / "libcloak_webkit_tabs.dylib"), "backend"))
+WEBKIT_TABS_DYLIB = BUILD_DIR / "libcloak_webkit_tabs.dylib"
+if not WEBKIT_TABS_DYLIB.is_file() or WEBKIT_TABS_DYLIB.stat().st_size == 0:
+    raise SystemExit(
+        f"Missing required WebKit tabs/stealth dylib: {WEBKIT_TABS_DYLIB}. "
+        "Run packaging/macos/build-dmg.sh to compile webkit_tabs.m before PyInstaller."
+    )
+datas.append((str(WEBKIT_TABS_DYLIB), "backend"))
 datas += collect_data_files("cloakbrowser")
 for package in ("cloakbrowser", "playwright", "fastapi", "uvicorn", "pydantic", "geoip2", "maxminddb"):
     datas += copy_metadata(package)
