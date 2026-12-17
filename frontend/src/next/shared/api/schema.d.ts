@@ -735,6 +735,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/license/seat": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get License Seat Status
+         * @description Real-time CloakBrowser seat availability combining local running windows and cloud lease.
+         */
+        get: operations["get_license_seat_status_api_license_seat_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/linkability": {
         parameters: {
             query?: never;
@@ -1314,6 +1334,26 @@ export interface paths {
          *     fills the form with the result, and saving stays an explicit user act.
          */
         post: operations["pull_profile_cookies_api_profiles__profile_id__cookies_pull_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/profiles/{profile_id}/ensure-proxy-preset": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ensure Profile Proxy Preset
+         * @description Ensure a SOCKS5 profile is bound to a saved proxy_preset so rotation settings can be edited in place.
+         */
+        post: operations["ensure_profile_proxy_preset_api_profiles__profile_id__ensure_proxy_preset_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2919,6 +2959,54 @@ export interface components {
             holder: string;
             /** Ttl Seconds */
             ttl_seconds?: number | null;
+        };
+        /** LicenseSeatStatusResponse */
+        LicenseSeatStatusResponse: {
+            /** Active */
+            active?: number | null;
+            /**
+             * Can Open Now
+             * @default true
+             */
+            can_open_now: boolean;
+            /** Detail */
+            detail?: string | null;
+            /**
+             * Label
+             * @default 名额空闲 · 可立即开窗
+             */
+            label: string;
+            /** Limit */
+            limit?: number | null;
+            /**
+             * Local Headless
+             * @default 0
+             */
+            local_headless: number;
+            /**
+             * Local Running
+             * @default 0
+             */
+            local_running: number;
+            /** Plan */
+            plan?: string | null;
+            /**
+             * Releasing
+             * @default false
+             */
+            releasing: boolean;
+            /**
+             * State
+             * @default ready
+             * @enum {string}
+             */
+            state: "ready" | "occupied_local" | "occupied_headless" | "releasing_cloud" | "keyless" | "unknown";
+            /**
+             * Tier
+             * @default unknown
+             * @enum {string}
+             */
+            tier: "none" | "free" | "paid" | "invalid" | "unknown";
         };
         /** LinkabilityCluster */
         LinkabilityCluster: {
@@ -5432,6 +5520,37 @@ export interface operations {
             };
         };
     };
+    get_license_seat_status_api_license_seat_get: {
+        parameters: {
+            query?: {
+                force?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LicenseSeatStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_linkability_api_linkability_get: {
         parameters: {
             query?: never;
@@ -6482,6 +6601,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CookiePullResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ensure_profile_proxy_preset_api_profiles__profile_id__ensure_proxy_preset_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                profile_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */
