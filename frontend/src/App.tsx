@@ -3,6 +3,7 @@ import { useProfiles } from "./hooks/useProfiles";
 import {
   api,
   setOnUnauthorized,
+  type HostArch,
   type HostOS,
   type LaunchMode,
   type ProfileCreateData,
@@ -151,6 +152,7 @@ function AppContent({ authRequired, authUsername, onAccountUpdated, onLogout }: 
   const [trashProfiles, setTrashProfiles] = useState<Profile[]>([]);
   const [managerError, setManagerError] = useState<string | null>(null);
   const [hostOS, setHostOS] = useState<HostOS>(() => detectClientHostOS());
+  const [hostArch, setHostArch] = useState<HostArch | null>(null);
   const [hostScreen, setHostScreen] = useState<number[] | null>(null);
   const [versions, setVersions] = useState<{ app: string | null; kernel: string | null } | null>(null);
   const [pendingLaunch, setPendingLaunch] = useState<{ entries: PreflightEntry[]; mode: LaunchMode } | null>(null);
@@ -158,7 +160,7 @@ function AppContent({ authRequired, authUsername, onAccountUpdated, onLogout }: 
   const selected = profiles.find((p) => p.id === selectedId) ?? null;
 
   const normalizeBrowserEngine = (value: Profile["browser_engine"]) => (
-    value === "cloakbrowser" || value === "system_chrome" || value === "auto" ? value : "auto"
+    value === "cloakbrowser" || value === "system_chrome" || value === "webkit" || value === "auto" ? value : "auto"
   );
 
   const loadManagerData = useCallback(async () => {
@@ -171,6 +173,7 @@ function AppContent({ authRequired, authUsername, onAccountUpdated, onLogout }: 
 
     if (statusResult.status === "fulfilled") {
       setHostOS(statusResult.value.host_os);
+      setHostArch(statusResult.value.host_arch ?? null);
       setHostScreen(statusResult.value.host_screen ?? null);
       setVersions({ app: statusResult.value.app_version ?? null, kernel: statusResult.value.binary_version || null });
     }
@@ -443,6 +446,7 @@ function AppContent({ authRequired, authUsername, onAccountUpdated, onLogout }: 
           groups={groups}
           proxyPresets={proxyPresets}
           hostOS={hostOS}
+          hostArch={hostArch}
           hostScreen={hostScreen}
           onSave={handleCreate}
           onCancel={() => setView("list")}
@@ -455,6 +459,7 @@ function AppContent({ authRequired, authUsername, onAccountUpdated, onLogout }: 
           groups={groups}
           proxyPresets={proxyPresets}
           hostOS={hostOS}
+          hostArch={hostArch}
           hostScreen={hostScreen}
           onSave={handleUpdate}
           onDelete={handleFormDelete}

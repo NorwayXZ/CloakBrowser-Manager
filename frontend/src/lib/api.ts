@@ -3,6 +3,7 @@
  */
 
 export type HostOS = "windows" | "macos" | "linux";
+export type HostArch = "arm64" | "x86_64" | (string & {});
 export type RuntimeMode = "native" | "docker";
 export type ViewerMode = "native-window" | "vnc";
 export type BrowserEngine = "auto" | "system_chrome" | "cloakbrowser" | "webkit";
@@ -200,6 +201,10 @@ export interface SystemStatus {
   binary_version: string;
   profiles_total: number;
   host_os: HostOS;
+  host_arch?: HostArch | null;
+  rosetta?: boolean;
+  webkit_ios_supported?: boolean | null;
+  webkit_ios_reason?: string | null;
   runtime_mode: RuntimeMode;
   viewer_mode: ViewerMode;
   /** This computer's screen [width, height]; profiles that follow it launch with it. */
@@ -216,6 +221,8 @@ export interface ManagerUpdateResult {
   message: string;
   log: string[];
   download_url?: string | null;
+  asset_keyword?: string | null;
+  asset_matched?: boolean | null;
 }
 
 export interface BrowserUpdateResult {

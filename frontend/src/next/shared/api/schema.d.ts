@@ -3168,6 +3168,10 @@ export interface components {
         ManagerUpdateResponse: {
             /** After */
             after?: string | null;
+            /** Asset Keyword */
+            asset_keyword?: string | null;
+            /** Asset Matched */
+            asset_matched?: boolean | null;
             /** Before */
             before?: string | null;
             /** Branch */
@@ -4029,6 +4033,8 @@ export interface components {
              * @default false
              */
             data_newer_than_app: boolean;
+            /** Host Arch */
+            host_arch?: string | null;
             /**
              * Host Os
              * @enum {string}
@@ -4038,6 +4044,11 @@ export interface components {
             host_screen?: number[] | null;
             /** Profiles Total */
             profiles_total: number;
+            /**
+             * Rosetta
+             * @default false
+             */
+            rosetta?: boolean;
             /** Running Count */
             running_count: number;
             /**
@@ -4050,6 +4061,10 @@ export interface components {
              * @enum {string}
              */
             viewer_mode: "native-window" | "vnc";
+            /** Webkit Ios Reason */
+            webkit_ios_reason?: string | null;
+            /** Webkit Ios Supported */
+            webkit_ios_supported?: boolean | null;
         };
         /** SwitchProxyRequest */
         SwitchProxyRequest: {

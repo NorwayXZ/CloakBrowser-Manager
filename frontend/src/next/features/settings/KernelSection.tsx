@@ -8,6 +8,23 @@ import { formatBytes, message, settingsApi, settingsKeys, useKernel, type Kernel
 type Busy = "check" | "update" | "save" | "license-save" | "license-remove" | "delete" | null;
 type Notice = { tone: "success" | "info" | "danger"; text: string };
 
+function formatKernelPlatform(platform: string | null | undefined): string {
+  switch (platform) {
+    case "darwin-arm64":
+      return "macOS Apple Silicon (darwin-arm64)";
+    case "darwin-x64":
+      return "macOS Intel (darwin-x64)";
+    case "win32-x64":
+      return "Windows x64 (win32-x64)";
+    case "linux-x64":
+      return "Linux x64 (linux-x64)";
+    case "linux-arm64":
+      return "Linux ARM64 (linux-arm64)";
+    default:
+      return platform ?? "未知";
+  }
+}
+
 export function licenseText(license: KernelLicense): { label: string; detail: string } {
   switch (license.tier) {
     case "paid":
@@ -196,7 +213,7 @@ function KernelPanel({ info, refreshing, onRefresh }: { info: KernelOverview; re
               items={[
                 { label: "授权", value: license.detail },
                 { label: "官方最新", value: latest ?? "点“检查更新”查看" },
-                { label: "平台", value: info.platform ?? "未知" },
+                { label: "平台", value: formatKernelPlatform(info.platform) },
                 { label: "Wrapper", value: `${info.wrapper_version ?? "未知"}（随 Manager 安装包更新）` },
               ]}
             />

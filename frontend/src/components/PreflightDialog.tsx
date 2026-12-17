@@ -75,7 +75,7 @@ export function PreflightDialog({ entries, onCancel, onConfirm }: PreflightDialo
 
               <div className="grid gap-2 border-b border-border px-4 py-3 text-xs text-slate-600 sm:grid-cols-4">
                 <div><span className="text-slate-400">外部 CDP</span><br />{Boolean(result.capabilities.external_cdp) ? "已开启" : "未开启"}</div>
-                <div><span className="text-slate-400">画像参数</span><br />{Boolean(result.capabilities.fingerprint_args) ? "CloakBrowser 底层" : "本机真实硬件"}</div>
+                <div><span className="text-slate-400">画像参数</span><br />{result.browser_engine === "webkit" ? "Apple WebKit（iOS 模拟）" : Boolean(result.capabilities.fingerprint_args) ? "CloakBrowser 底层" : "本机真实硬件"}</div>
                 <div><span className="text-slate-400">DNS 策略</span><br />{result.capabilities.proxy_dns_policy === "proxy_host_resolver" ? "通过代理解析" : "直连"}</div>
                 <div><span className="text-slate-400">TLS</span><br />{Boolean(result.capabilities.tls_externally_verified) ? "已外部验证" : "浏览器原生，未外部验证"}</div>
               </div>

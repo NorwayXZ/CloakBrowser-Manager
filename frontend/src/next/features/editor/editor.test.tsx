@@ -611,6 +611,58 @@ describe("saving and leaving", () => {
     });
     expect((body as { fingerprint_options?: { portable_cookies?: boolean } }).fingerprint_options?.portable_cookies).toBe(false);
   });
+
+  it("shows Intel Mac presets, Intel/AMD Metal GPU presets, and macOS < 14 WebKit warning on x86_64 hosts", async () => {
+    const fetchMock = mockFetch(
+      shellRoutes([
+        {
+          path: "/api/status",
+          respond: {
+            ...STATUS,
+            host_os: "macos",
+            host_arch: "x86_64",
+            host_screen: [1792, 1120],
+            webkit_ios_supported: false,
+            webkit_ios_reason: "iPhone WebKit 内核需要 macOS 14 Sonoma 及以上系统（当前为 macOS 13）。",
+          },
+        },
+        { path: "/api/profiles", respond: () => profiles },
+        { path: "/api/groups", respond: [] },
+        { path: "/api/proxy-presets", respond: [] },
+        { path: "/api/warmup/targets", respond: [] },
+        { method: "POST", path: "/api/profiles", respond: (body: unknown) => ({ ...EXISTING, ...(body as object), id: "new-intel" }) },
+      ]),
+    );
+    renderApp("/profiles/new");
+    await screen.findByRole("textbox", { name: /^名称/ });
+
+    const deviceSelect = screen.getByLabelText("设备型号");
+    expect(within(deviceSelect).getByRole("option", { name: 'MacBook Pro 16" (Intel 2019)' })).toBeInTheDocument();
+    expect(within(deviceSelect).queryByRole("option", { name: "MacBook Pro 14 M4 (2024)" })).not.toBeInTheDocument();
+    expect(screen.getByText(/在这台 Intel Mac 上，内核按稳定种子生成整套 Mac 设备/)).toBeInTheDocument();
+
+    const gpuSelect = screen.getByLabelText("GPU 预设");
+    expect(within(gpuSelect).getByRole("option", { name: "macOS AMD Radeon Pro 5300M" })).toBeInTheDocument();
+    expect(within(gpuSelect).queryByRole("option", { name: "Apple M4" })).not.toBeInTheDocument();
+
+    // Switching to iOS shows the backend macOS < 14 WebKit warning banner immediately.
+    fireEvent.click(radio("操作系统", "iOS（iPhone 手机）"));
+    expect(screen.getByText("当前 macOS 版本不支持 Apple WebKit 手机引擎")).toBeInTheDocument();
+    expect(screen.getByText(/iPhone WebKit 内核需要 macOS 14 Sonoma/)).toBeInTheDocument();
+
+    // Switch back to macOS, pick an Intel Mac preset and save.
+    fireEvent.click(radio("操作系统", "macOS（电脑）"));
+    fireEvent.change(deviceSelect, { target: { value: "imac_27_intel_2020" } });
+    setName("Intel iMac 号");
+    const body = await create(fetchMock);
+    expect(body).toMatchObject({
+      name: "Intel iMac 号",
+      platform: "macos",
+      device_profile: "imac_27_intel_2020",
+      gpu_vendor: "Google Inc. (AMD)",
+      gpu_renderer: "ANGLE (ATI Technologies Inc., ANGLE Metal Renderer: AMD Radeon Pro 5500 XT, Unspecified Version)",
+    });
+  });
 });
 
 describe("Windows host parity", () => {

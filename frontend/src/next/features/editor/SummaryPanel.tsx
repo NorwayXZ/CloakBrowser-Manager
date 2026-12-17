@@ -1,12 +1,12 @@
 import { Shuffle } from "lucide-react";
 import { Button } from "../../ui";
 import { normalizeFormEngine, summaryRows } from "./model";
-import type { HostOS } from "./types";
+import type { HostArch, HostOS } from "./types";
 import type { Editor } from "./useEditor";
 
 /** Live 概要 of what the browser will present, as in the current editor. */
-export function SummaryPanel({ editor, hostOS, hostScreen, isEdit }: { editor: Editor; hostOS: HostOS | null; hostScreen: number[] | null; isEdit: boolean }) {
-  const rows = summaryRows({ form: editor.form, proxyParts: editor.proxyParts, proxyTest: editor.proxyTest, hostOS, hostScreen, isEdit });
+export function SummaryPanel({ editor, hostOS, hostArch = null, hostScreen, isEdit }: { editor: Editor; hostOS: HostOS | null; hostArch?: HostArch | null; hostScreen: number[] | null; isEdit: boolean }) {
+  const rows = summaryRows({ form: editor.form, proxyParts: editor.proxyParts, proxyTest: editor.proxyTest, hostOS, hostArch, hostScreen, isEdit });
   const seed = editor.form.fingerprint_seed;
   const serial = seed ? String(seed).replace(/\D/g, "").slice(0, 6).padStart(6, "0") : "";
   const engine = normalizeFormEngine(editor.form.browser_engine);

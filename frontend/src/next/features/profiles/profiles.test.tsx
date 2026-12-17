@@ -1441,6 +1441,67 @@ describe("homepage inline name, exit proxy & IP rotation dashboard", () => {
       clientHeightSpy.mockRestore();
     }
   });
+
+  it("labels Apple WebKit accurately in PreflightDialog and FingerprintReportDialog instead of 系统 Chrome 原生", async () => {
+    const iosStopped = makeProfile({
+      id: "ios-preflight",
+      name: "iPhone 16 测试机",
+      platform: "ios",
+      device_profile: "iphone_16",
+      browser_engine: "webkit",
+      status: "stopped",
+    });
+    const iosRunning = makeProfile({
+      id: "ios-running",
+      name: "iPhone 16 运行中",
+      platform: "ios",
+      device_profile: "iphone_16",
+      browser_engine: "webkit",
+      status: "running",
+      launch_mode: "manual",
+    });
+    profiles = [iosStopped, iosRunning];
+    await renderList([
+      {
+        path: /\/api\/profiles\/ios-preflight\/preflight/,
+        respond: {
+          status: "warning",
+          browser_engine: "webkit",
+          launch_mode: "manual",
+          can_launch: true,
+          issues: [{ severity: "warning", code: "macos_rosetta_mismatch", message: "检测到 Rosetta 2 运行环境" }],
+          capabilities: { external_cdp: false, fingerprint_args: false, proxy_dns_policy: "proxy_host_resolver", tls_externally_verified: false },
+        },
+      },
+      {
+        path: /\/api\/profiles\/ios-running\/fingerprint-report/,
+        respond: {
+          profile_id: "ios-running",
+          expected: { browser_engine: "webkit", launch_mode: "manual", external_cdp: false, locale: "en-US", timezone: "America/Los_Angeles" },
+          collection: "passive",
+          proxy_geo: null,
+          network: { dns_externally_verified: false },
+          analysis: { status: "pass", error_count: 0, warning_count: 0, issues: [] },
+          raw: {},
+        },
+      },
+    ]);
+
+    openMenu(screen.getByRole("button", { name: "「iPhone 16 测试机」的更多操作" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "打开前检查" }));
+    const dialog = await screen.findByRole("dialog", { name: "打开前检查" });
+    expect(within(dialog).getByText(/Apple WebKit（Safari 真机引擎）/)).toBeInTheDocument();
+    expect(within(dialog).getByText("Apple WebKit（iOS 模拟）")).toBeInTheDocument();
+    expect(within(dialog).queryByText(/系统 Chrome 原生/)).not.toBeInTheDocument();
+    expect(within(dialog).queryByText("本机真实硬件")).not.toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+
+    openMenu(screen.getByRole("button", { name: "「iPhone 16 运行中」的更多操作" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "指纹自检" }));
+    const report = await screen.findByRole("dialog", { name: "指纹自检 · iPhone 16 运行中" });
+    expect(await within(report).findByText("Apple WebKit（Safari）")).toBeInTheDocument();
+  });
 });
 
 describe("Windows host parity on homepage and nursery", () => {

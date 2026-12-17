@@ -14,6 +14,13 @@ function scopeLabel(scope: string) {
   return scope === "main" ? "主页面" : scope === "worker" ? "Worker" : "iframe";
 }
 
+function formatEngine(engine: string | null | undefined) {
+  if (engine === "webkit") return "Apple WebKit（Safari）";
+  if (engine === "cloakbrowser") return "CloakBrowser（防检测浏览器）";
+  if (engine === "system_chrome") return "系统 Chrome 原生";
+  return engine ?? "未知";
+}
+
 export function externalProbe(report: FingerprintReport): ExternalNetworkProbe | null {
   const main = report.raw.main as { network?: { externalProbe?: unknown } } | undefined;
   const probe = main?.network?.externalProbe;
@@ -113,7 +120,7 @@ function ReportBody({ report }: { report: FingerprintReport }) {
 
       <KeyValueList
         items={[
-          { label: "当前引擎", value: report.expected.browser_engine ?? "未知" },
+          { label: "当前引擎", value: formatEngine(report.expected.browser_engine) },
           { label: "预期语言", value: report.expected.locale ?? "未设置" },
           { label: "预期时区", value: report.expected.timezone ?? "未设置" },
           { label: "外部 CDP", value: report.expected.external_cdp ? "已开启" : "未开启" },

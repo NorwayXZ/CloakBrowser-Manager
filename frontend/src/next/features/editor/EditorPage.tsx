@@ -18,7 +18,7 @@ import { groupOf, isNurseryGroupName, isNurseryProfile, seedDeviceLabel, UNGROUP
 import { FingerprintSection, MoreFingerprintSection } from "./sections/FingerprintSections";
 import { ProxySection } from "./sections/ProxySection";
 import { SummaryPanel } from "./SummaryPanel";
-import type { HostOS } from "./types";
+import type { HostArch, HostOS } from "./types";
 import { readDraft, useEditor } from "./useEditor";
 
 const ResetProfileDialog = lazy(() => import("../profiles/ResetProfileDialog").then((m) => ({ default: m.ResetProfileDialog })));
@@ -68,7 +68,10 @@ export function EditorPage({
       key={profile?.id ?? (defaultGroup ? `new:${defaultGroup}` : "new")}
       profile={profile}
       hostOS={(status.data?.host_os as HostOS | undefined) ?? null}
+      hostArch={status.data?.host_arch ?? null}
       hostScreen={status.data?.host_screen ?? null}
+      webkitIosSupported={status.data?.webkit_ios_supported ?? null}
+      webkitIosReason={status.data?.webkit_ios_reason ?? null}
       groups={mergedGroups}
       presets={presets.data ?? []}
       kernelChoices={installedKernels.data ?? null}
@@ -91,7 +94,10 @@ function EditorSkeleton() {
 function Editor({
   profile,
   hostOS,
+  hostArch,
   hostScreen,
+  webkitIosSupported,
+  webkitIosReason,
   groups,
   presets,
   kernelChoices,
@@ -100,7 +106,10 @@ function Editor({
 }: {
   profile: Profile | null;
   hostOS: HostOS | null;
+  hostArch: HostArch | null;
   hostScreen: number[] | null;
+  webkitIosSupported: boolean | null;
+  webkitIosReason: string | null;
   groups: Parameters<typeof BasicSection>[0]["groups"];
   presets: Parameters<typeof ProxySection>[0]["presets"];
   kernelChoices: KernelChoicesOverview | null;
@@ -112,7 +121,7 @@ function Editor({
   const toast = useToast();
   const queryClient = useQueryClient();
   const { trash } = useProfileActions();
-  const editor = useEditor(profile, hostOS, defaultGroup);
+  const editor = useEditor(profile, hostOS, defaultGroup, hostArch);
   const [saving, setSaving] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -324,18 +333,22 @@ function Editor({
               kernelChoices={kernelChoices}
               groups={groups}
               hostOS={hostOS}
+              hostArch={hostArch}
+              webkitIosSupported={webkitIosSupported}
+              webkitIosReason={webkitIosReason}
               nameError={nameError}
               onNameChange={() => setNameError(null)}
               seedDeviceLabel={seedDeviceLabel(profile)}
+              seedDeviceApplies={typeof profile?.seed_device?.applies === "boolean" ? profile.seed_device.applies : null}
             />
             <ProxySection editor={editor} presets={presets} />
-            <FingerprintSection editor={editor} hostOS={hostOS} hostScreen={hostScreen} isEdit={isEdit} />
+            <FingerprintSection editor={editor} hostOS={hostOS} hostArch={hostArch} hostScreen={hostScreen} isEdit={isEdit} />
             <MoreFingerprintSection editor={editor} hostOS={hostOS} />
             <AdvancedSection editor={editor} profileId={profile?.id ?? null} hostOS={hostOS} />
           </div>
 
           <div className="min-w-0 xl:sticky xl:top-14 xl:h-fit">
-            <SummaryPanel editor={editor} hostOS={hostOS} hostScreen={hostScreen} isEdit={isEdit} />
+            <SummaryPanel editor={editor} hostOS={hostOS} hostArch={hostArch} hostScreen={hostScreen} isEdit={isEdit} />
           </div>
         </div>
         </FormLayoutProvider>

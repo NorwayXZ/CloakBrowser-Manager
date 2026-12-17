@@ -75,12 +75,14 @@ function UpdateIndicator() {
   const update = useAppUpdateWatcher();
   const check = useUpdateCheck();
   const state = update.data;
-  let badge: { tone: "accent" | "success" | "danger" | "info"; text: string; spinning?: boolean } | null = null;
+  let badge: { tone: "accent" | "success" | "danger" | "info" | "warning"; text: string; spinning?: boolean } | null = null;
   if (state && APP_UPDATE_ACTIVE.has(state.phase)) {
     const pct = state.phase === "downloading" && state.total ? ` ${Math.min(100, Math.round(((state.done ?? 0) / state.total) * 100))}%` : "";
     badge = { tone: "accent", text: `${state.label ?? "正在更新"}${pct}`, spinning: true };
   } else if (state?.last_result) {
     badge = state.last_result.ok ? { tone: "success", text: `已更新到 ${state.last_result.to}` } : { tone: "danger", text: "更新没有成功" };
+  } else if (check.data?.manager.asset_matched === false && check.data.manager.after) {
+    badge = { tone: "warning", text: `新版本 ${check.data.manager.after}（暂无此架构）` };
   } else if (check.data?.manager.download_url) {
     badge = { tone: "info", text: `新版本 ${check.data.manager.after ?? ""}`.trim() };
   }

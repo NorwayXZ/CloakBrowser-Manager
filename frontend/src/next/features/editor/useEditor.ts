@@ -20,7 +20,7 @@ import {
   type ProxyKind,
   type ProxyParts,
 } from "./model";
-import type { EditorForm, FingerprintOptions, HostOS, ProxyTestResult } from "./types";
+import type { EditorForm, FingerprintOptions, HostArch, HostOS, ProxyTestResult } from "./types";
 
 const DRAFT_PREFIX = "cbm.editor-draft.";
 
@@ -58,12 +58,12 @@ function writeDraft(scope: string, state: EditorState | null) {
 }
 
 /** Editor state and every field rule, mirroring the current panel's editor. */
-export function useEditor(profile: Profile | null, hostOS: HostOS | null, defaultGroup?: string) {
+export function useEditor(profile: Profile | null, hostOS: HostOS | null, defaultGroup?: string, hostArch?: HostArch | null) {
   const profileId = profile?.id ?? null;
   const draftScope = profileId ?? (defaultGroup ? `new:${defaultGroup}` : "new");
   // Computed once: the page remounts the editor (key) for another profile.
   const [initial] = useState(() => {
-    const base = initialState(profile, hostOS);
+    const base = initialState(profile, hostOS, hostArch);
     return !profile && defaultGroup ? { ...base, form: { ...base.form, group_name: defaultGroup } } : base;
   });
   const [state, setState] = useState<EditorState>(initial);
@@ -71,8 +71,8 @@ export function useEditor(profile: Profile | null, hostOS: HostOS | null, defaul
   const [proxyTestError, setProxyTestError] = useState<string | null>(null);
   const { form, proxyParts } = state;
 
-  const baseline = useMemo(() => JSON.stringify(buildPayload(initial.form, hostOS)), [initial, hostOS]);
-  const dirty = JSON.stringify(buildPayload(form, hostOS)) !== baseline;
+  const baseline = useMemo(() => JSON.stringify(buildPayload(initial.form, hostOS, hostArch)), [initial, hostOS, hostArch]);
+  const dirty = JSON.stringify(buildPayload(form, hostOS, hostArch)) !== baseline;
 
   // Keep the draft while there is something unsaved.
   const draftTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -121,12 +121,12 @@ export function useEditor(profile: Profile | null, hostOS: HostOS | null, defaul
     setForm,
     restore: (draft: EditorState) => setState(draft),
     discardDraft: () => writeDraft(draftScope, null),
-    payload: () => buildPayload(form, hostOS),
-    changeEngine: (engine: EditableEngine) => setForm((f) => changeEngine(f, engine, hostOS)),
+    payload: () => buildPayload(form, hostOS, hostArch),
+    changeEngine: (engine: EditableEngine) => setForm((f) => changeEngine(f, engine, hostOS, hostArch)),
     changeKernelVersion: (ver: string | null) => setForm((f) => changeKernelVersion(f, ver, profileId !== null)),
     changePlatform: (platform: DevicePlatform) => setForm((f) => changePlatform(f, platform, hostOS)),
-    changeDevice: (id: string) => setForm((f) => changeDevice(f, id, hostOS)),
-    randomizeDevice: () => setForm((f) => randomizeDevice(f, hostOS)),
+    changeDevice: (id: string) => setForm((f) => changeDevice(f, id, hostOS, hostArch)),
+    randomizeDevice: () => setForm((f) => randomizeDevice(f, hostOS, Math.random, hostArch)),
     randomizeSeed: () => set("fingerprint_seed", randomFingerprintSeed()),
     applyGpuPreset: (name: string) => {
       const preset = GPU_PRESETS[name];

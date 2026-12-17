@@ -6,6 +6,7 @@
  */
 
 export type HostOS = "windows" | "macos" | "linux";
+export type HostArch = "arm64" | "x86_64" | (string & {});
 export type BrowserEngine = "auto" | "system_chrome" | "cloakbrowser" | "webkit";
 
 export interface FingerprintOptions {

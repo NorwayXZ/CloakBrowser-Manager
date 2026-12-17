@@ -122,6 +122,20 @@ describe("detection reports", () => {
     expect(await screen.findByRole("dialog", { name: "Pixelscan 截图" })).toBeInTheDocument();
   });
 
+  it("displays macOS host architecture on Intel x86_64 check reports", async () => {
+    const intelReport = {
+      ...REPORT,
+      id: "rep-intel",
+      environment: { ...REPORT.environment, profile_name: "intel-mac", host_os: "macos", host_arch: "x86_64" },
+    };
+    await open("/settings/checks?report=rep-intel", [
+      { path: "/api/site-checks", respond: [{ ...SUMMARY, id: "rep-intel", profile_name: "intel-mac", host_os: "macos" }] },
+      { path: "/api/site-checks/rep-intel", respond: intelReport },
+    ]);
+    expect(await screen.findByRole("heading", { name: "intel-mac：未通过" })).toBeInTheDocument();
+    expect(screen.getByText(/macOS \(Intel x86_64\)/)).toBeInTheDocument();
+  });
+
   it("shows counts, the egress note, local items and IP caveats", async () => {
     const rich: Report = {
       ...REPORT,

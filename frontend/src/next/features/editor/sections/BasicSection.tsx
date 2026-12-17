@@ -3,9 +3,9 @@ import { forwardRef, useState } from "react";
 import { Badge, Banner, Button, FormField, Hint, Input, Section, Segmented, Select, Textarea } from "../../../ui";
 import type { ProfileGroup } from "../../profiles/types";
 import { downloadCookieExport, editorApi, type KernelChoicesOverview } from "../api";
-import { getDeviceProfileFamiliesForExactPlatform, getDeviceProfilesForExactPlatform, getDevicePlatformForHost } from "../deviceProfiles";
+import { getDeviceProfileFamiliesForExactPlatform, getDeviceProfilesForExactPlatform, getDevicePlatformForHost, isIntelMacHost } from "../deviceProfiles";
 import { ACCOUNT_PLATFORM_OPTIONS, defaultCookieDomain, normalizeFormEngine, platformLabel, selectedDevice } from "../model";
-import type { CookieExportFormat, HostOS } from "../types";
+import type { CookieExportFormat, HostArch, HostOS } from "../types";
 import type { Editor } from "../useEditor";
 
 const COOKIE_FORMAT_LABELS = { json: "JSON", netscape: "Netscape", header: "Name=Value" } as const;
@@ -22,23 +22,28 @@ export const BasicSection = forwardRef<HTMLInputElement, {
   kernelChoices?: KernelChoicesOverview | null;
   groups: ProfileGroup[];
   hostOS: HostOS | null;
+  hostArch?: HostArch | null;
+  webkitIosSupported?: boolean | null;
+  webkitIosReason?: string | null;
   nameError: string | null;
   onNameChange: () => void;
-  /** The Apple device the kernel builds from this seed, once a launch has seen it. */
+  /** The Mac device the kernel builds from this seed, once a launch has seen it. */
   seedDeviceLabel?: string | null;
-}>(function BasicSection({ editor, profileId, kernelVersion, hasBeenOpened = false, kernelChoices = null, groups, hostOS, nameError, onNameChange, seedDeviceLabel }, nameRef) {
+  seedDeviceApplies?: boolean | null;
+}>(function BasicSection({ editor, profileId, kernelVersion, hasBeenOpened = false, kernelChoices = null, groups, hostOS, hostArch = null, webkitIosSupported = null, webkitIosReason = null, nameError, onNameChange, seedDeviceLabel, seedDeviceApplies = null }, nameRef) {
   const { form, set } = editor;
   const ios = form.platform === "ios";
   const legacyIosChromium = ios && form.browser_engine === "cloakbrowser";
   const engine = ios ? (legacyIosChromium ? "cloakbrowser" : "webkit") : normalizeFormEngine(form.browser_engine);
   const platform = getDevicePlatformForHost(hostOS);
   const selectedPlatform = ios ? "ios" : platform;
-  const presets = getDeviceProfilesForExactPlatform(selectedPlatform);
-  const families = getDeviceProfileFamiliesForExactPlatform(selectedPlatform);
-  const device = selectedDevice(form, hostOS);
-  // On a Mac the kernel derives a whole Apple device from the seed and
+  const presets = getDeviceProfilesForExactPlatform(selectedPlatform, hostArch);
+  const families = getDeviceProfileFamiliesForExactPlatform(selectedPlatform, hostArch);
+  const device = selectedDevice(form, hostOS, hostArch);
+  // On a Mac the kernel derives a whole Mac device from the seed and
   // ignores the template picked here.
-  const seedDerived = hostOS === "macos" && platform === "macos" && engine === "cloakbrowser" && !ios;
+  const seedDerived = hostOS === "macos" && platform === "macos" && engine === "cloakbrowser" && !ios && seedDeviceApplies !== false;
+  const intelMac = hostOS === "macos" && isIntelMacHost(hostArch);
 
   return (
     <Section id="form-basic" title="基础设置" description="名称、分组、账号平台只用于管理；浏览器、设备型号、User-Agent、Cookie 和启动页面会影响实际打开的浏览器。">
@@ -142,6 +147,11 @@ export const BasicSection = forwardRef<HTMLInputElement, {
               该 iPhone 环境当前仍使用 Chromium 内核模拟外观，会暴露 V8 / Blink / Chrome TLS 指纹且占用 1 个 Pro 授权名额；建议切回 Apple WebKit（Safari 真机引擎 · 不占名额）。
             </Banner>
           )}
+          {ios && webkitIosSupported === false && (
+            <Banner tone="warning" title="当前 macOS 版本不支持 Apple WebKit 手机引擎">
+              {webkitIosReason || "iPhone 手机环境需要 macOS 14（Sonoma）及以上版本才能运行真正的 Apple WebKit 内核；当前系统版本过低，启动会被阻止。"}
+            </Banner>
+          )}
         </FormField>
         {engine === "cloakbrowser" && !ios && (
           <KernelVersionPicker
@@ -157,7 +167,7 @@ export const BasicSection = forwardRef<HTMLInputElement, {
             ios
               ? "选择具体的 iPhone 手机型号，屏幕尺寸、像素密度与手机硬件标识会同步切换。"
               : seedDerived
-                ? `在这台 Mac 上，内核按稳定种子生成整套 Apple 设备（GPU、核心数、内存），这里的选择只作记录、不会生效。网站实际看到：${seedDeviceLabel ?? "首次打开后显示"}。`
+                ? `在这台${intelMac ? " Intel " : " "}Mac 上，内核按稳定种子生成整套 Mac 设备（GPU、核心数、内存），这里的选择只作记录、不会生效。网站实际看到：${seedDeviceLabel ?? "首次打开后显示"}。`
                 : "一键套用同平台的屏幕、CPU、GPU 组合；稳定原生下主要用作记录，防检测浏览器会写入可控参数。"
           }
         >
@@ -395,7 +405,7 @@ function KernelVersionPicker({
       label="防检测内核版本"
       description={
         selectedIsOss
-          ? `已选开源免授权内核 ${selectedVersion}：完全不走授权码校验，不占用免费版那 1 个并发名额，可同时无限多开多个窗口（甚至可与 158 Pro 窗口同时并排打开）。`
+          ? `已选开源免授权内核 ${selectedVersion}：完全不走授权码校验，不占用免费版那 1 个并发名额，可同时无限多开多个窗口（甚至可与 Pro 窗口同时并排打开）。`
           : primaryOss
             ? `默认跟随最新 Pro 内核${isFreeTier ? "（免费授权同时限开 1 窗）" : ""}；如果你想同时多开多个窗口、不占授权名额，可直接切到本机已安装的 ${primaryOss.version} 开源版内核。`
             : "新建环境在首次打开前可指定本机已安装的内核版本；首次打开后会自动固定以保护登录状态。"

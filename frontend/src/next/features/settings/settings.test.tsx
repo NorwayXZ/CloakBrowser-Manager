@@ -1003,4 +1003,75 @@ describe("settings › about and update", () => {
     expect(screen.getByLabelText("命令行 / REST配置")).not.toHaveTextContent("./bin/cloak");
     await expectNoAxeViolations(agentView.container);
   });
+
+  it("displays Intel x86_64 arch, manual DMG arch label, and handles missing arch asset without saying 已是最新", async () => {
+    mockFetch(
+      shellRoutes([
+        { path: "/api/status", respond: { ...STATUS, running_count: 0, host_os: "macos", host_arch: "x86_64", rosetta: false } },
+        { path: "/api/app/update", respond: updateState({ supported: true }) },
+        {
+          method: "POST",
+          path: "/api/update",
+          respond: {
+            ok: true,
+            updated: false,
+            before: "0.7.2",
+            after: "0.8.0",
+            branch: null,
+            restart_required: false,
+            message: "发现新版本 0.8.0，但当前发布中未找到 x86_64.dmg。",
+            log: [],
+            download_url: "https://github.com/NorwayXZ/CloakBrowser-Manager/releases/tag/v0.8.0",
+            asset_keyword: "x86_64.dmg",
+            asset_matched: false,
+          },
+        },
+        { method: "POST", path: "/api/browser/update", respond: { ...BROWSER, platform: "darwin-x64" } },
+      ]),
+    );
+    renderApp("/settings/about");
+    expect(await screen.findByText("macOS (Intel x86_64)")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "检查更新" }));
+    expect(await screen.findByText("发现新版本 0.8.0，当前架构暂无对应安装包")).toBeInTheDocument();
+    expect(screen.getByText("当前架构暂无对应安装包，请前往发布页查看。")).toBeInTheDocument();
+    expect(screen.queryByText("已是最新")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "立即更新" })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "前往发布页查看" })).toHaveAttribute(
+      "href",
+      "https://github.com/NorwayXZ/CloakBrowser-Manager/releases/tag/v0.8.0",
+    );
+  });
+
+  it("shows Rosetta 2 warning on Apple Silicon running x86_64 and labels arch-matched DMG download", async () => {
+    mockFetch(
+      shellRoutes([
+        { path: "/api/status", respond: { ...STATUS, running_count: 0, host_os: "macos", host_arch: "arm64", rosetta: true } },
+        { path: "/api/app/update", respond: updateState({ supported: true }) },
+        {
+          method: "POST",
+          path: "/api/update",
+          respond: {
+            ...PACKAGED_CHECK,
+            download_url: "https://example.com/CloakBrowser-Manager-0.8.0-arm64.dmg",
+            asset_keyword: "arm64.dmg",
+            asset_matched: true,
+          },
+        },
+        { method: "POST", path: "/api/browser/update", respond: BROWSER },
+      ]),
+    );
+    renderApp("/settings/about");
+    expect(await screen.findByText("macOS (Apple Silicon arm64)")).toBeInTheDocument();
+    expect(screen.getByText("当前正通过 Rosetta 2 运行 Intel 版本")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "检查更新" }));
+    expect(await screen.findByRole("link", { name: "手动下载安装包（Apple Silicon arm64）" })).toHaveAttribute(
+      "href",
+      "https://example.com/CloakBrowser-Manager-0.8.0-arm64.dmg",
+    );
+  });
+
+  it("formats darwin-x64 cleanly in KernelSection", async () => {
+    await open("/settings/kernel", [{ path: "/api/kernel", respond: overview({ platform: "darwin-x64" }) }], "浏览器内核");
+    expect(await screen.findByText("macOS Intel (darwin-x64)")).toBeInTheDocument();
+  });
 });

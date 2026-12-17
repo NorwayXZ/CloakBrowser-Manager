@@ -17,8 +17,10 @@ export function NativeWindowStatus({
   browserEngine,
   launchMode,
 }: NativeWindowStatusProps) {
+  const isWebkit = browserEngine === "webkit";
   const isSystemChrome = browserEngine === "system_chrome";
   const isManual = launchMode === "manual" || !cdpUrl;
+  const windowLabel = isWebkit ? "Apple WebKit（Safari）" : isSystemChrome ? "Google Chrome 原生" : "CloakBrowser/Chromium";
 
   return (
     <div className="flex h-full items-center justify-center p-8">
@@ -26,7 +28,7 @@ export function NativeWindowStatus({
         <Monitor className="mx-auto mb-4 h-10 w-10 text-accent" />
         <h2 className="text-lg font-medium text-slate-900">已在原生窗口打开</h2>
         <p className="mt-2 text-sm text-slate-500">
-          {profileName} 正在这台电脑上运行。请在弹出的 {isSystemChrome ? "Google Chrome 原生" : "CloakBrowser/Chromium"} 窗口里浏览。
+          {profileName} 正在这台电脑上运行。请在弹出的 {windowLabel} 窗口里浏览。
         </p>
         {isManual ? (
           <div className="mt-5 flex flex-wrap items-center justify-center gap-2 text-xs text-emerald-700">
