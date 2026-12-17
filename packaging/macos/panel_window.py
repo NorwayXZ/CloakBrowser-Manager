@@ -260,7 +260,7 @@ class PanelWindowController(NSObject):
         return None
 
     def webView_decidePolicyForNavigationAction_decisionHandler_(self, _webview, action, handler):
-        if action.shouldPerformDownload():
+        if hasattr(action, "shouldPerformDownload") and action.shouldPerformDownload():
             handler(POLICY_DOWNLOAD)
             return
         url = action.request().URL()

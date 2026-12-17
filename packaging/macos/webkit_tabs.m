@@ -1503,7 +1503,11 @@ static const void *kTabBarAssocKey = &kTabBarAssocKey;
 // 1. Page scripts (CreepJS / Fingerprint.com) never see any JS execution or object.
 // 2. Network fetch uses WKWebView's own proxied WKWebsiteDataStore (zero direct IP leak).
 - (void)scheduleFaviconFetchForItem:(CloakTabItem *)item {
-    if (!@available(macOS 11.0, *)) return;
+    if (@available(macOS 11.0, *)) {
+        // Supported: WKContentWorld.defaultClientWorld requires macOS 11+.
+    } else {
+        return;
+    }
     WKWebView *wv = item.webView;
     NSURL *pageURL = wv.URL;
     NSString *host = [pageURL.host lowercaseString];
