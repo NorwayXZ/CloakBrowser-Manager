@@ -4048,7 +4048,7 @@ export interface components {
              * Rosetta
              * @default false
              */
-            rosetta?: boolean;
+            rosetta: boolean;
             /** Running Count */
             running_count: number;
             /**
