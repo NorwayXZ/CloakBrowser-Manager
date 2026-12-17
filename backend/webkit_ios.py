@@ -272,9 +272,8 @@ def _playwright_macos_host_platform(
     if major is None:
         return ""
     arch = detect_host_arch(machine)
-    is_apple_silicon = arch == "arm64" or (
-        machine is None and (rosetta if rosetta is not None else is_rosetta_translated())
-    )
+    is_rosetta = rosetta if rosetta is not None else (machine is None and is_rosetta_translated())
+    is_apple_silicon = arch == "arm64" or is_rosetta
     if major >= 11 and is_apple_silicon:
         return f"mac{major}-arm64"
     return f"mac{major}"
@@ -660,7 +659,7 @@ _WORKER_TEMPLATE = r"""
     patchMethod(GLCtor.prototype, 'getParameter', function(origFn, args) {
       const res = origFn.apply(this, args);
       if (args.length > 0 && typeof res === 'string') {
-        const p = args[0];
+        const p = args[0] >>> 0;
         if (p === 0x9245 && res !== 'Apple Inc.') return 'Apple Inc.';
         if (p === 0x9246 && res !== 'Apple GPU') return 'Apple GPU';
       }
@@ -1486,7 +1485,7 @@ _PAGE_TEMPLATE = r"""
     patchMethod(GLCtor.prototype, 'getParameter', function(origFn, args) {
       const res = origFn.apply(this, args);
       if (args.length > 0 && typeof res === 'string') {
-        const p = args[0];
+        const p = args[0] >>> 0;
         if (p === 0x9245 && res !== 'Apple Inc.') return 'Apple Inc.';
         if (p === 0x9246 && res !== 'Apple GPU') return 'Apple GPU';
       }

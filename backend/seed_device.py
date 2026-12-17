@@ -20,11 +20,11 @@ KEY = "seed_device:{kernel}:{seed}"
 ARCH_KEY = "seed_device:{arch}:{kernel}:{seed}"
 _APPLE_GPU_RE = re.compile(r"Apple (M\d+(?: (?:Pro|Max|Ultra))?)")
 _INTEL_GPU_RE = re.compile(
-    r"(Intel(?:\(R\))?\s+(?:Iris(?:\(TM\)|\(R\))?\s+(?:Plus|Pro)|Iris(?:\(TM\)|\(R\))?|UHD|HD)\s+Graphics(?:\s+[A-Za-z0-9]+)?)",
+    r"(Intel(?:\(R\))?\s+(?:Iris(?:\(TM\)|\(R\))?\s+(?:Plus|Pro)|Iris(?:\(TM\)|\(R\))?|UHD|HD)\s+Graphics(?:\s+P?\d{3,4}[A-Za-z]?)?)",
     re.I,
 )
 _AMD_GPU_RE = re.compile(
-    r"(AMD\s+Radeon(?:\s+Pro)?(?:\s+[A-Za-z0-9]+(?:\s+(?:XT|Pro|Vega\s+\d+))?)?)",
+    r"(AMD\s+Radeon(?:\s+Pro)?(?:\s+(?:Vega(?:\s+(?:II(?:\s+Duo)?|\d{2}))?|RX\s+\d{3,4}[A-Za-z]?(?:\s+XT)?|R\d\s+M\d{3,4}[A-Za-z]?|W\d{4}[A-Za-z]?(?:\s+Duo)?|\d{3,4}[A-Za-z]?(?:\s+XT)?))?)",
     re.I,
 )
 

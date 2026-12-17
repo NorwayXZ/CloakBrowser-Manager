@@ -225,6 +225,7 @@ def test_webkit_macos14_special_directory_resolution(tmp_path: Path, monkeypatch
 
 def test_playwright_macos_host_platform_rosetta_vs_intel():
     assert webkit_ios._playwright_macos_host_platform(mac_ver="14.7.1", machine="x86_64", rosetta=False) == "mac14"
+    assert webkit_ios._playwright_macos_host_platform(mac_ver="14.5", machine="x86_64", rosetta=True) == "mac14-arm64"
     assert webkit_ios._playwright_macos_host_platform(mac_ver="15.3.0", machine="x86_64", rosetta=False) == "mac15"
     assert webkit_ios._playwright_macos_host_platform(mac_ver="14.7.1", machine="arm64") == "mac14-arm64"
     assert webkit_ios._playwright_macos_host_platform(mac_ver="14.7.1", rosetta=True) == "mac14-arm64"
@@ -291,9 +292,10 @@ def test_webkit_ios_scripts_clamp_intel_amd_webgl_and_webgpu():
         WebGLRenderingContext.prototype.getExtension = function(n) { return n === '__cloak_brand_probe__' ? null : {}; };
         WebGLRenderingContext.prototype.getParameter = function(p) {
           if (!(this instanceof WebGLRenderingContext)) throw new TypeError('Illegal invocation');
-          if (p === 0x9245) return 'Intel Inc.';
-          if (p === 0x9246) return 'ANGLE (ATI Technologies Inc., AMD Radeon Pro 5500M)';
-          if (p === 0x1F00) return 'WebKit';
+          const u = p >>> 0;
+          if (u === 0x9245) return 'Intel Inc.';
+          if (u === 0x9246) return 'ANGLE (ATI Technologies Inc., AMD Radeon Pro 5500M)';
+          if (u === 0x1F00) return 'WebKit';
           return null;
         };
         function GPUAdapterInfo() {}
@@ -320,6 +322,9 @@ def test_webkit_ios_scripts_clamp_intel_amd_webgl_and_webgpu():
         console.log(JSON.stringify({
           vendor: gl.getParameter(0x9245),
           renderer: gl.getParameter(0x9246),
+          vendorStrCoerced: gl.getParameter('37445'),
+          rendererStrCoerced: gl.getParameter('37446'),
+          rendererUint32Wrapped: gl.getParameter(0x100009246),
           glVendor: gl.getParameter(0x1F00),
           unenabled: gl.getParameter(0x9999),
           badThrew,
@@ -334,6 +339,9 @@ def test_webkit_ios_scripts_clamp_intel_amd_webgl_and_webgpu():
         out = json.loads(res.stdout.strip())
         assert out["vendor"] == "Apple Inc."
         assert out["renderer"] == "Apple GPU"
+        assert out["vendorStrCoerced"] == "Apple Inc."
+        assert out["rendererStrCoerced"] == "Apple GPU"
+        assert out["rendererUint32Wrapped"] == "Apple GPU"
         assert out["glVendor"] == "WebKit"
         assert out["unenabled"] is None
         assert out["badThrew"] is True
@@ -460,6 +468,14 @@ def test_seed_device_parses_intel_and_amd_mac_gpus_and_arch_scopes_keys():
         _rep("ANGLE (ATI Technologies Inc., ANGLE Metal Renderer: AMD Radeon Pro 5500 XT, Unspecified Version)", 16, 8)
     )
     assert amd["model"] == "AMD Radeon Pro 5500 XT"
+
+    # Regression coverage for real Intel Mac Vega, RX, and OpenGL Engine strings
+    assert seed_device.from_report(_rep("AMD Radeon Pro Vega 20 OpenGL Engine"))["model"] == "AMD Radeon Pro Vega 20"
+    assert seed_device.from_report(_rep("AMD Radeon Pro Vega 48 OpenGL Engine"))["model"] == "AMD Radeon Pro Vega 48"
+    assert seed_device.from_report(_rep("AMD Radeon Pro Vega II Duo"))["model"] == "AMD Radeon Pro Vega II Duo"
+    assert seed_device.from_report(_rep("AMD Radeon RX 580 OpenGL Engine"))["model"] == "AMD Radeon RX 580"
+    assert seed_device.from_report(_rep("Intel(R) Iris(TM) Plus Graphics OpenGL Engine"))["model"] == "Intel Iris Plus Graphics"
+    assert seed_device.from_report(_rep("Intel(R) Iris(TM) Plus Graphics 655 OpenGL Engine"))["model"] == "Intel Iris Plus Graphics 655"
 
     assert seed_device.describe({"model": None, "cores": 8, "memory_gb": 8}) == "Mac 芯片 · 8 核 · 8 GB"
 
