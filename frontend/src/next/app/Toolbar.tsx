@@ -168,11 +168,17 @@ function ThemeMenu() {
   );
 }
 
-export const SHORTCUTS = [
+const SHORTCUT_ITEMS = [
   { combo: "mod+1", label: "环境" },
   { combo: "mod+4", label: "产房（专用注册环境）" },
   { combo: "mod+2", label: "资源（代理、邮箱）" },
   { combo: "mod+3", label: "设置" },
   { combo: "?", label: "显示快捷键" },
   { combo: "esc", label: "关闭对话框或菜单" },
-].map((item) => ({ ...item, keys: formatShortcut(item.combo) }));
+] as const;
+
+export function getShortcuts() {
+  return SHORTCUT_ITEMS.map((item) => ({ ...item, keys: formatShortcut(item.combo) }));
+}
+
+export const SHORTCUTS = getShortcuts();

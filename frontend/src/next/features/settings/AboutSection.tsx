@@ -29,7 +29,7 @@ export function AboutSection() {
           />
         )}
       </Section>
-      {status.data && <UpdateSection packaged={packaged} running={status.data.running_count} />}
+      {status.data && <UpdateSection packaged={packaged} running={status.data.running_count} hostOS={status.data.host_os} />}
       <LegacySwitch />
     </div>
   );
@@ -67,7 +67,7 @@ function LegacySwitch() {
   );
 }
 
-function UpdateSection({ packaged, running }: { packaged: boolean; running: number }) {
+function UpdateSection({ packaged, running, hostOS }: { packaged: boolean; running: number; hostOS?: string | null }) {
   const queryClient = useQueryClient();
   const confirm = useConfirm();
   const check = useUpdateCheck();
@@ -123,9 +123,9 @@ function UpdateSection({ packaged, running }: { packaged: boolean; running: numb
       }
     >
       <div className="flex flex-col gap-3">
-        <AppUpdatePanel available={check.data?.manager.download_url ? (check.data.manager.after ?? null) : null} downloadUrl={check.data?.manager.download_url ?? null} running={running} />
+        <AppUpdatePanel available={check.data?.manager.download_url ? (check.data.manager.after ?? null) : null} downloadUrl={check.data?.manager.download_url ?? null} running={running} hostOS={hostOS} />
         {error && <Banner tone="danger" title={packaged ? "检查更新失败" : "拉取更新失败"}>{error}</Banner>}
-        {check.data && <CheckResult result={check.data} onDismiss={() => queryClient.setQueryData(settingsKeys.updateCheck, null)} />}
+        {check.data && <CheckResult result={check.data} hostOS={hostOS} onDismiss={() => queryClient.setQueryData(settingsKeys.updateCheck, null)} />}
         {!check.data && !error && !busy && <p className="text-sm text-fg-2">还没有检查过。</p>}
       </div>
     </Section>
@@ -133,10 +133,14 @@ function UpdateSection({ packaged, running }: { packaged: boolean; running: numb
 }
 
 /** Says what the check found, without claiming an upgrade that only needs a download or a restart. */
-function CheckResult({ result, onDismiss }: { result: UpdateCheck; onDismiss: () => void }) {
+function CheckResult({ result, hostOS, onDismiss }: { result: UpdateCheck; hostOS?: string | null; onDismiss: () => void }) {
   const { manager, browser, browserError } = result;
+  const isWindows = hostOS === "windows";
   const restart = manager.restart_required;
   const checkFailed = !manager.download_url && !restart && !manager.updated && manager.after === null;
+  const managerMessage = isWindows
+    ? manager.message?.replace(/打开后把新 App 拖到「应用程序」覆盖旧版即可/g, "运行下载的安装包即可覆盖升级")
+    : manager.message;
   const title = manager.download_url
     ? `发现新版本${manager.after ? ` ${manager.after}` : ""}，需要下载安装`
     : restart || browser?.restart_required
@@ -154,7 +158,7 @@ function CheckResult({ result, onDismiss }: { result: UpdateCheck; onDismiss: ()
       action={<IconButton label="关闭检查结果" size="sm" icon={<X className="h-4 w-4" />} onClick={onDismiss} />}
     >
       <div className="flex flex-col gap-2">
-        <p className="whitespace-pre-line">{[manager.message, browser?.message].filter(Boolean).join("\n")}</p>
+        <p className="whitespace-pre-line">{[managerMessage, browser?.message].filter(Boolean).join("\n")}</p>
         {browserError && <p className="text-danger">内核检查失败：{browserError}</p>}
         {browser && (
           <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs">
@@ -164,7 +168,13 @@ function CheckResult({ result, onDismiss }: { result: UpdateCheck; onDismiss: ()
             <span className={browser.binary_verified ? "font-medium text-success" : "font-medium text-danger"}>内核：{browser.binary_verified ? "已验证" : "未验证"}</span>
           </div>
         )}
-        {restart && <p className="font-medium text-fg">请关闭当前终端里的 Manager，然后重新运行启动命令（或 ./bin/cloak restart）。</p>}
+        {restart && (
+          <p className="font-medium text-fg">
+            {isWindows
+              ? "请关闭当前终端里的 Manager，然后重新运行启动命令（如 python -m uvicorn backend.main:app --port 8080）。"
+              : "请关闭当前终端里的 Manager，然后重新运行启动命令（或 ./bin/cloak restart）。"}
+          </p>
+        )}
         {!restart && browser?.restart_required && <p className="font-medium text-fg">请关闭正在运行的浏览器，重新打开后使用新内核。</p>}
         {manager.download_url && !manager.updated && (
           <a className={buttonClass("secondary", "sm")} href={manager.download_url} target="_blank" rel="noreferrer">
@@ -183,7 +193,8 @@ function percent(state: AppUpdateState): number | null {
 }
 
 /** The packaged app's one-click update: offer, progress, and the last result. */
-function AppUpdatePanel({ available, downloadUrl, running }: { available: string | null; downloadUrl: string | null; running: number }) {
+function AppUpdatePanel({ available, downloadUrl, running, hostOS }: { available: string | null; downloadUrl: string | null; running: number; hostOS?: string | null }) {
+  const isWindows = hostOS === "windows";
   const queryClient = useQueryClient();
   const confirm = useConfirm();
   const update = useAppUpdate();
@@ -232,7 +243,9 @@ function AppUpdatePanel({ available, downloadUrl, running }: { available: string
         {state.phase === "restarting" && (
           <p className="text-xs text-fg-2">
             {stalled
-              ? "等了 3 分钟还没看到新版本。请从菜单栏或托盘确认应用是否在运行，必要时手动重新打开。"
+              ? isWindows
+                ? "等了 3 分钟还没看到新版本。请从系统托盘确认应用是否在运行，必要时从开始菜单或桌面快捷方式重新打开。"
+                : "等了 3 分钟还没看到新版本。请从菜单栏确认应用是否在运行，必要时手动重新打开。"
               : "应用正在退出并替换为新版本，新版本启动后这个页面会自动刷新。"}
           </p>
         )}

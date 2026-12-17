@@ -322,6 +322,7 @@ export const DEVICE_PROFILE_FAMILIES: DeviceProfileFamily[] = [
 ];
 
 export const DEFAULT_DEVICE_PROFILE_ID: DeviceProfileId = "native_macos";
+export const DEFAULT_WINDOWS_CLOAK_DEVICE_PROFILE_ID: DeviceProfileId = "win_desktop_uhd_770_1080";
 export const DEFAULT_DEVICE_PROFILE_IDS: Record<DevicePlatform, DeviceProfileId> = {
   macos: "native_macos",
   windows: "native_windows",
@@ -335,6 +336,12 @@ export function getDevicePlatformForHost(hostOS?: HostOS | null): DevicePlatform
 export function getDefaultDeviceProfileId(hostOS?: HostOS | DevicePlatform | null): DeviceProfileId {
   if (hostOS === "ios") return DEFAULT_DEVICE_PROFILE_IDS.ios;
   return hostOS === "windows" ? DEFAULT_DEVICE_PROFILE_IDS.windows : DEFAULT_DEVICE_PROFILE_IDS.macos;
+}
+
+/** Default device preset for a newly created CloakBrowser profile on this host. */
+export function getDefaultNewDeviceProfileId(hostOS?: HostOS | DevicePlatform | null): DeviceProfileId {
+  if (hostOS === "ios") return DEFAULT_DEVICE_PROFILE_IDS.ios;
+  return hostOS === "windows" ? DEFAULT_WINDOWS_CLOAK_DEVICE_PROFILE_ID : DEFAULT_DEVICE_PROFILE_IDS.macos;
 }
 
 export function getDeviceProfile(id?: string | null): DeviceProfilePreset {

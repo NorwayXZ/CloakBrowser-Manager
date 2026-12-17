@@ -24,6 +24,7 @@ import {
   useConfirm,
   useToast,
 } from "../../ui";
+import { useManagerStatus } from "../app/api";
 import { useProfiles } from "../profiles/api";
 import { isRunning } from "../profiles/format";
 import { AutoBackupSection } from "./AutoBackupSection";
@@ -76,6 +77,8 @@ function BackupTab() {
   const backups = useBackups();
   const auto = useAutoBackup();
   const profiles = useProfiles();
+  const status = useManagerStatus();
+  const revealHint = status.data?.host_os === "windows" ? "在资源管理器中打开" : status.data?.host_os === "macos" ? "在访达中打开" : "在文件管理器中打开";
   const running = (profiles.data ?? []).filter(isRunning).length;
   const [busy, setBusy] = useState<"full" | "restore" | "export" | "import" | null>(null);
   // The last success that is worth keeping on screen (where restored data went, what was imported).
@@ -219,7 +222,12 @@ function BackupTab() {
           <Button icon={<Upload className="h-4 w-4" />} loading={busy === "restore"} disabled={busy !== null || blocked} title={stopFirst} onClick={() => restoreInput.current?.click()}>
             从备份文件恢复
           </Button>
-          <Button variant="ghost" icon={<FolderOpen className="h-4 w-4" />} title={backups.data?.location} onClick={() => void dataApi.reveal().catch((error) => toast.show({ tone: "error", title: "没能打开文件夹", description: message(error) }))}>
+          <Button
+            variant="ghost"
+            icon={<FolderOpen className="h-4 w-4" />}
+            title={backups.data?.location ? `${revealHint}：${backups.data.location}` : revealHint}
+            onClick={() => void dataApi.reveal().catch((error) => toast.show({ tone: "error", title: "没能打开文件夹", description: message(error) }))}
+          >
             打开备份文件夹
           </Button>
         </div>

@@ -8,7 +8,7 @@ import { useHotkeys } from "../shared/lib/hotkeys";
 import { Banner, Dialog, Kbd, Spinner, useToast } from "../ui";
 import { NAV_ITEMS } from "./nav";
 import { RouteErrorBoundary } from "./RouteErrorBoundary";
-import { SHORTCUTS, Toolbar } from "./Toolbar";
+import { getShortcuts, Toolbar } from "./Toolbar";
 
 export function AppShell() {
   const location = useLocation();
@@ -44,7 +44,7 @@ export function AppShell() {
       <VersionFooter />
       <Dialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} title="快捷键" size="sm">
         <ul className="flex flex-col gap-2">
-          {SHORTCUTS.map((item) => (
+          {getShortcuts().map((item) => (
             <li key={item.combo} className="flex items-center justify-between gap-4">
               <span className="text-fg-2">{item.label}</span>
               <Kbd>{item.keys}</Kbd>
@@ -59,11 +59,15 @@ export function AppShell() {
 /** The panel was rebuilt but the Manager serving it was not restarted. */
 function OutdatedBackendBanner() {
   const { backendOutdated } = usePreferences();
+  const status = useManagerStatus();
   if (!backendOutdated) return null;
+  const isWindows = status.data?.host_os === "windows";
   return (
     <div className="mx-auto w-full max-w-[1320px] shrink-0 px-6 pb-2 lg:px-10">
       <Banner tone="warning" title="Manager 服务是旧版本，需要重启">
-        面板已经更新，但正在运行的 Manager 服务还是旧版本，部分功能用不了。源码版请运行 ./bin/cloak restart；安装包版请从菜单栏或托盘退出后重新打开。
+        {isWindows
+          ? "面板已经更新，但正在运行的 Manager 服务还是旧版本，部分功能用不了。安装包版请从系统托盘退出后重新打开；源码版请重启当前终端里的服务。"
+          : "面板已经更新，但正在运行的 Manager 服务还是旧版本，部分功能用不了。源码版请运行 ./bin/cloak restart；安装包版请从菜单栏或托盘退出后重新打开。"}
       </Banner>
     </div>
   );

@@ -20,8 +20,10 @@ import {
 } from "../lib/api";
 import {
   applyDeviceProfile,
+  DEFAULT_WINDOWS_CLOAK_DEVICE_PROFILE_ID,
   type DevicePlatform,
   getDefaultDeviceProfileId,
+  getDefaultNewDeviceProfileId,
   getDeviceProfileFamiliesForExactPlatform,
   getDeviceProfilesForExactPlatform,
   getDeviceProfilesForPlatform,
@@ -378,7 +380,7 @@ function createDefaultForm(hostOS?: HostOS | null): ProfileCreateData {
     // 50 GB 配额消除 BrowserScan 的无痕模式扣分）；可随时在下方切回「自动」。
     fingerprint_options: { noise: false, storage_quota_mb: 50000, portable_cookies: true },
     tags: [],
-  }, getDeviceProfile(getDefaultDeviceProfileId(hostOS)));
+  }, getDeviceProfile(getDefaultNewDeviceProfileId(hostOS)));
 }
 
 function isProxyScheme(value: string): value is ProxyScheme {
@@ -894,12 +896,20 @@ export function ProfileForm({
   };
 
   const handleEngineChange = (engine: EditableBrowserEngine) => {
-    setForm((prev) => applyDeviceProfile(
-      { ...prev, browser_engine: engine },
-      platformFitsHost(selectedDeviceProfile.platform, allowedPlatform)
-        ? selectedDeviceProfile
-        : getDeviceProfile(getDefaultDeviceProfileId(allowedPlatform)),
-    ));
+    setForm((prev) => {
+      if (hostOS === "windows" && engine === "system_chrome") {
+        return applyDeviceProfile({ ...prev, browser_engine: engine }, getDeviceProfile("native_windows"));
+      }
+      if (hostOS === "windows" && engine === "cloakbrowser" && prev.device_profile === "native_windows") {
+        return applyDeviceProfile({ ...prev, browser_engine: engine }, getDeviceProfile(DEFAULT_WINDOWS_CLOAK_DEVICE_PROFILE_ID));
+      }
+      return applyDeviceProfile(
+        { ...prev, browser_engine: engine },
+        platformFitsHost(selectedDeviceProfile.platform, allowedPlatform)
+          ? selectedDeviceProfile
+          : getDeviceProfile(getDefaultDeviceProfileId(allowedPlatform)),
+      );
+    });
   };
 
   const addLaunchArg = () => {

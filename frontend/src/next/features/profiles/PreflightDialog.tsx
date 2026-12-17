@@ -94,7 +94,7 @@ export function PreflightDialog({
                 <div className="min-w-0">
                   <div className="truncate text-sm font-semibold text-fg">{profile.name}</div>
                   <div className="text-xs text-fg-3">
-                    {result.browser_engine === "cloakbrowser" ? "防检测浏览器" : "系统 Chrome 原生"} ·{" "}
+                    {result.browser_engine === "webkit" ? "Apple WebKit" : result.browser_engine === "cloakbrowser" ? "防检测浏览器" : "系统 Chrome 原生"} ·{" "}
                     {result.launch_mode === "manual" ? "日常模式，不开外部 CDP" : "调试模式"}
                   </div>
                 </div>

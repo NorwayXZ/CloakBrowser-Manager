@@ -310,6 +310,11 @@ function Editor({
                 {saveError}
               </Banner>
             )}
+            {isEdit && profile.platform === "ios" && hostOS !== null && hostOS !== "macos" && (
+              <Banner tone="warning" title="iPhone（iOS）环境仅支持在 macOS 上运行">
+                {`当前电脑是 ${hostOS === "windows" ? "Windows" : hostOS}，不支持 Apple WebKit 手机环境；下方已自动切换为本机桌面配置，保存后即可作为 ${hostOS === "windows" ? "Windows" : "桌面"} 环境使用。`}
+              </Banner>
+            )}
             <BasicSection
               ref={nameRef}
               editor={editor}

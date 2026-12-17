@@ -25,6 +25,9 @@ export function FingerprintSection({ editor, hostOS, hostScreen, isEdit }: { edi
   const follows = screenFollowsDisplay(form, hostScreen);
   const resolution = currentResolution(form);
   const resolutionPresets = ios ? IPHONE_RESOLUTION_PRESETS : RESOLUTION_PRESETS;
+  const gpuPresetNames = Object.keys(GPU_PRESETS).filter((name) =>
+    form.platform === "windows" ? !name.startsWith("Apple ") : form.platform === "macos" ? name.startsWith("Apple ") : true,
+  );
   const preview = fingerprintPreviewRows({ form, proxyParts: editor.proxyParts, proxyTest: editor.proxyTest, hostOS, hostScreen, isEdit });
 
   return (
@@ -59,7 +62,9 @@ export function FingerprintSection({ editor, hostOS, hostScreen, isEdit }: { edi
               ? "手机竖屏逻辑分辨率（随上面选的 iPhone 机型自动切换），不会跟随电脑大屏幕。"
               : follows
                 ? "每次启动时读取这台电脑主显示器的分辨率。检测网站能通过 CSS 媒体查询读到真实屏幕，自定义的分辨率和它对不上会被判为不一致。"
-                : "浏览器看到的逻辑分辨率，不是 Retina 屏的物理像素，例如 MacBook Pro 14 常见 1512 × 982。"
+                : form.platform === "windows"
+                  ? "浏览器看到的逻辑分辨率（受系统缩放影响，不是物理像素），例如 1080p 屏幕 100% 缩放为 1920 × 1080。"
+                  : "浏览器看到的逻辑分辨率，不是 Retina 屏的物理像素，例如 MacBook Pro 14 常见 1512 × 982。"
           }
         >
           <Select
@@ -119,7 +124,7 @@ export function FingerprintSection({ editor, hostOS, hostScreen, isEdit }: { edi
               }}
             >
               <option value="">选择预设…</option>
-              {Object.keys(GPU_PRESETS).map((name) => (
+              {gpuPresetNames.map((name) => (
                 <option key={name} value={name}>
                   {name}
                 </option>
@@ -238,7 +243,9 @@ export function MoreFingerprintSection({ editor, hostOS }: { editor: Editor; hos
             <Hint>
               {isWebkit
                 ? "在真苹果 WebKit 上按稳定种子对边缘像素与音频做极轻微固定偏移，让同一台 Mac 上的多个 iPhone 账号互不串号；单账号只需一台真机指纹时也可以关闭。"
-                : "噪声让每个环境的 Canvas、WebGL、音频输出各不相同。实测多数现代检测器对噪声净扣分，新建环境默认关闭；想回到内核默认可以切回“自动”；macOS 设备型号默认关闭。"}
+                : mac
+                  ? "噪声让每个环境的 Canvas、WebGL、音频输出各不相同。实测多数现代检测器对噪声净扣分，新建环境默认关闭；想回到内核默认可以切回“自动”；macOS 设备型号默认关闭。"
+                  : "噪声让每个环境的 Canvas、WebGL、音频输出各不相同。实测多数现代检测器对噪声净扣分，新建环境默认关闭；想回到内核默认可以切回“自动”。"}
             </Hint>
           }
         >

@@ -7,6 +7,7 @@ import { request } from "../../shared/api/client";
 import { cn } from "../../shared/lib/cn";
 import { formatShortcut, useHotkeys } from "../../shared/lib/hotkeys";
 import { Button, EmptyState, ErrorState, IconButton, Input, Kbd, Menu, MenuItem, MenuSeparator, Skeleton, useToast } from "../../ui";
+import { useManagerStatus } from "../app/api";
 import { profileKeys, profilesApi, useGroups, useLicenseSeat, useProfiles } from "./api";
 import { useProfileActions } from "./actions";
 import { ALL_GROUPS, countByGroup, filterProfiles, formatDateTime, groupOf, isNurseryGroupName, isNurseryProfile, isRunning, matchesSearch, recentActivityOf, UNGROUPED } from "./format";
@@ -59,6 +60,7 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
 
   const profiles = useProfiles();
   const groups = useGroups();
+  const status = useManagerStatus();
   const licenseSeat = useLicenseSeat();
   const [recheckingSeat, setRecheckingSeat] = useState(false);
   const prevSeatStateRef = useRef<string | null>(null);
@@ -121,14 +123,17 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
   );
   const desktopCount = useMemo(() => all.filter((p) => p.platform !== "ios").length, [all]);
   const iosCount = useMemo(() => all.filter((p) => p.platform === "ios").length, [all]);
+  const isMacHost = (status.data?.host_os ?? "macos") === "macos";
+  const showNurseryKindFilter = isMacHost || iosCount > 0;
+  const effectiveKind: NurseryKind = showNurseryKindFilter ? kind : "all";
   const { pinned, toggle: togglePin } = usePinnedProfiles();
   const visible = useMemo(() => {
     const byGroupAndQuery = filterProfiles(all, deferredQuery, group);
-    const byKind = !isNursery || kind === "all"
+    const byKind = !isNursery || effectiveKind === "all"
       ? byGroupAndQuery
-      : byGroupAndQuery.filter((p) => (kind === "ios" ? p.platform === "ios" : p.platform !== "ios"));
+      : byGroupAndQuery.filter((p) => (effectiveKind === "ios" ? p.platform === "ios" : p.platform !== "ios"));
     return pinnedFirst(byKind, pinned);
-  }, [all, deferredQuery, group, isNursery, kind, pinned]);
+  }, [all, deferredQuery, effectiveKind, group, isNursery, pinned]);
   const counts = useMemo(() => countByGroup(all), [all]);
   const otherGroupMatches = useMemo(() => {
     if (isNursery || !deferredQuery.trim() || visible.length > 0) return [];
@@ -320,7 +325,7 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
   const showDevice = tableWidth === 0 || tableWidth >= 960;
   const showNotes = tableWidth === 0 || tableWidth >= 1160;
   const showGroup = !isNursery && group === ALL_GROUPS && (tableWidth === 0 || tableWidth >= 1280);
-  const filtered = query.trim() !== "" || (!isNursery ? group !== UNGROUPED : kind !== "all");
+  const filtered = query.trim() !== "" || (!isNursery ? group !== UNGROUPED : effectiveKind !== "all");
 
   return (
     <div className="flex h-full min-h-0 flex-col pt-5">
@@ -376,13 +381,15 @@ export function ProfilesPage({ scope = "regular" }: { scope?: "regular" | "nurse
 
           {isNursery ? (
             <>
-              <NurseryFilterBar
-                total={all.length}
-                desktopCount={desktopCount}
-                iosCount={iosCount}
-                value={kind}
-                onChange={(next) => setParam("k", next === "all" ? null : next)}
-              />
+              {showNurseryKindFilter && (
+                <NurseryFilterBar
+                  total={all.length}
+                  desktopCount={desktopCount}
+                  iosCount={iosCount}
+                  value={effectiveKind}
+                  onChange={(next) => setParam("k", next === "all" ? null : next)}
+                />
+              )}
               <div role="note" aria-label="产房养号计划表" className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-border bg-surface px-3 py-2 text-xs text-fg-2">
                 <span className="font-semibold text-fg">养号与循环计划表：</span>
                 <span>① 第 1 天点「暖一轮」跑 1 次</span>

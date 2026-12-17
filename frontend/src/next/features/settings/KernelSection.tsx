@@ -163,7 +163,7 @@ function KernelPanel({ info, refreshing, onRefresh }: { info: KernelOverview; re
       <Section
         id="kernel"
         title="浏览器内核"
-        description="只有“防检测浏览器”引擎使用这个内核；“稳定原生”用电脑上的 Google Chrome，跟着 Chrome 自己更新。更新后，已经打开的浏览器要关掉重开才会用上新内核。"
+        description="只有“防检测浏览器”引擎使用这个内核；其中开源免授权版（如 145）不占并发名额、可无限多开。“稳定原生”用电脑上的 Google Chrome（同样不占名额），跟着 Chrome 自己更新。更新后，已经打开的浏览器要关掉重开才会用上新内核。"
       >
         <div className="flex flex-col gap-4">
           <div className="flex flex-wrap items-start justify-between gap-4">
@@ -322,6 +322,7 @@ function KernelPanel({ info, refreshing, onRefresh }: { info: KernelOverview; re
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-mono font-medium text-fg">{item.version}</span>
                       <Badge>{item.pro ? "Pro" : "免费版"}</Badge>
+                      {!item.pro && <Badge tone="accent">不占名额</Badge>}
                       {item.in_use && (
                         <Badge tone="success">
                           <CheckCircle2 className="h-3 w-3" aria-hidden />

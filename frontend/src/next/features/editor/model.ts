@@ -7,7 +7,9 @@
 import type { Profile } from "../profiles/types";
 import {
   applyDeviceProfile,
+  DEFAULT_WINDOWS_CLOAK_DEVICE_PROFILE_ID,
   getDefaultDeviceProfileId,
+  getDefaultNewDeviceProfileId,
   getDeviceProfile,
   getDeviceProfilesForPlatform,
   getDevicePlatformForHost,
@@ -253,7 +255,7 @@ export function createDefaultForm(hostOS?: HostOS | null): EditorForm {
       fingerprint_options: { noise: false, storage_quota_mb: 50000, portable_cookies: true },
       tags: [],
     },
-    getDeviceProfile(getDefaultDeviceProfileId(hostOS)),
+    getDeviceProfile(getDefaultNewDeviceProfileId(hostOS)),
   );
 }
 
@@ -338,6 +340,12 @@ export function buildPayload(form: EditorForm, hostOS?: HostOS | null): EditorFo
 }
 
 export function changeEngine(form: EditorForm, engine: EditableEngine, hostOS?: HostOS | null): EditorForm {
+  if (hostOS === "windows" && engine === "system_chrome") {
+    return applyDeviceProfile({ ...form, browser_engine: engine }, getDeviceProfile("native_windows"));
+  }
+  if (hostOS === "windows" && engine === "cloakbrowser" && form.device_profile === "native_windows") {
+    return applyDeviceProfile({ ...form, browser_engine: engine }, getDeviceProfile(DEFAULT_WINDOWS_CLOAK_DEVICE_PROFILE_ID));
+  }
   return applyDeviceProfile({ ...form, browser_engine: engine }, selectedDevice(form, hostOS));
 }
 

@@ -3,6 +3,7 @@ import { RefreshCw } from "lucide-react";
 import { useState } from "react";
 import { cn } from "../../shared/lib/cn";
 import { Banner, Button, CodeBlock, CopyField, ErrorState, Section, Skeleton, Table, TD, TH, THead, Tabs, TR, useToast } from "../../ui";
+import { useManagerStatus } from "../app/api";
 import {
   message,
   settingsApi,
@@ -124,24 +125,29 @@ function PermissionSection() {
 // Only used when the Manager has login protection on: the admin token (AUTH_TOKEN) is the bearer.
 const TOKEN_PLACEHOLDER = "<你的 AUTH_TOKEN>";
 
-function connectionSnippets(origin: string, enforced: boolean) {
+function connectionSnippets(origin: string, enforced: boolean, isWindows = false) {
   const mcpUrl = `${origin}/api/agent/mcp`;
   const bearer = TOKEN_PLACEHOLDER;
+  const codexPath = isWindows ? "%USERPROFILE%\\.codex\\config.toml" : "~/.codex/config.toml";
   return [
     {
       id: "claude-code",
       label: "Claude Code",
       note: "在终端里执行一次即可。",
       code: enforced
-        ? `claude mcp add --transport http cloakbrowser-manager ${mcpUrl} \\\n  --header "Authorization: Bearer ${bearer}"`
+        ? isWindows
+          ? `claude mcp add --transport http cloakbrowser-manager ${mcpUrl} --header "Authorization: Bearer ${bearer}"`
+          : `claude mcp add --transport http cloakbrowser-manager ${mcpUrl} \\\n  --header "Authorization: Bearer ${bearer}"`
         : `claude mcp add --transport http cloakbrowser-manager ${mcpUrl}`,
     },
     {
       id: "codex",
       label: "Codex",
-      note: enforced ? "写进 ~/.codex/config.toml，AUTH_TOKEN 放在环境变量里。" : "写进 ~/.codex/config.toml。",
+      note: enforced ? `写进 ${codexPath}，AUTH_TOKEN 放在环境变量里。` : `写进 ${codexPath}。`,
       code: enforced
-        ? `[mcp_servers.cloakbrowser-manager]\nurl = "${mcpUrl}"\nbearer_token_env_var = "CLOAK_AUTH_TOKEN"\n\n# 终端里：\nexport CLOAK_AUTH_TOKEN=${bearer}`
+        ? isWindows
+          ? `[mcp_servers.cloakbrowser-manager]\nurl = "${mcpUrl}"\nbearer_token_env_var = "CLOAK_AUTH_TOKEN"\n\n# PowerShell 里：\n$env:CLOAK_AUTH_TOKEN="${bearer}"`
+          : `[mcp_servers.cloakbrowser-manager]\nurl = "${mcpUrl}"\nbearer_token_env_var = "CLOAK_AUTH_TOKEN"\n\n# 终端里：\nexport CLOAK_AUTH_TOKEN=${bearer}`
         : `[mcp_servers.cloakbrowser-manager]\nurl = "${mcpUrl}"`,
     },
     {
@@ -157,26 +163,35 @@ function connectionSnippets(origin: string, enforced: boolean) {
     {
       id: "rest",
       label: "命令行 / REST",
-      note: "不支持 MCP 的 AI 工具，用函数调用或 shell 即可。",
-      code: [
-        `# 当前档位下可用的工具（OpenAI 函数格式）`,
-        `curl -s ${origin}/api/agent/tools?format=openai${enforced ? ` \\\n  -H "Authorization: Bearer ${bearer}"` : ""}`,
-        ``,
-        `# 调用一个工具`,
-        `curl -s -X POST ${origin}/api/agent/tools/list_profiles \\\n  -H "Content-Type: application/json"${enforced ? ` \\\n  -H "Authorization: Bearer ${bearer}"` : ""} -d '{}'`,
-        ``,
-        `# 仓库里的命令行`,
-        `./bin/cloak profiles --json`,
-      ].join("\n"),
+      note: "不支持 MCP 的 AI 工具，用函数调用或命令行即可。",
+      code: isWindows
+        ? [
+            `# 当前档位下可用的工具（OpenAI 函数格式）`,
+            `curl.exe -s "${origin}/api/agent/tools?format=openai"${enforced ? ` -H "Authorization: Bearer ${bearer}"` : ""}`,
+            ``,
+            `# 调用一个工具`,
+            `curl.exe -s -X POST "${origin}/api/agent/tools/list_profiles" -H "Content-Type: application/json"${enforced ? ` -H "Authorization: Bearer ${bearer}"` : ""} -d "{}"`,
+          ].join("\n")
+        : [
+            `# 当前档位下可用的工具（OpenAI 函数格式）`,
+            `curl -s ${origin}/api/agent/tools?format=openai${enforced ? ` \\\n  -H "Authorization: Bearer ${bearer}"` : ""}`,
+            ``,
+            `# 调用一个工具`,
+            `curl -s -X POST ${origin}/api/agent/tools/list_profiles \\\n  -H "Content-Type: application/json"${enforced ? ` \\\n  -H "Authorization: Bearer ${bearer}"` : ""} -d '{}'`,
+            ``,
+            `# 仓库里的命令行`,
+            `./bin/cloak profiles --json`,
+          ].join("\n"),
     },
   ];
 }
 
 function ConnectSection() {
   const tokens = useAgentTokens();
+  const status = useManagerStatus();
   const origin = window.location.origin;
   const enforced = tokens.data?.enforced ?? false;
-  const snippets = connectionSnippets(origin, enforced);
+  const snippets = connectionSnippets(origin, enforced, status.data?.host_os === "windows");
   const [snippetTab, setSnippetTab] = useState("claude-code");
   return (
     <Section

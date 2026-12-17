@@ -612,3 +612,104 @@ describe("saving and leaving", () => {
     expect((body as { fingerprint_options?: { portable_cookies?: boolean } }).fingerprint_options?.portable_cookies).toBe(false);
   });
 });
+
+describe("Windows host parity", () => {
+  it("defaults new profiles on a Windows host to platform=windows + authentic D3D11 hardware preset, follows screen, and hides all iOS/WebKit/Apple M* controls", async () => {
+    const { fetchMock, container } = await openEditor("/profiles/new", "windows", [1920, 1080]);
+
+    // OS is locked to Windows; no macOS/iOS segmented switch
+    expect(screen.queryByRole("radiogroup", { name: "操作系统" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/iOS（iPhone 手机）/)).not.toBeInTheDocument();
+
+    // Browser dropdown has only system Chrome and CloakBrowser, never Apple WebKit
+    const browserSelect = screen.getByLabelText("浏览器") as HTMLSelectElement;
+    expect(browserSelect.value).toBe("cloakbrowser");
+    expect(within(browserSelect).getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "稳定原生（系统 Chrome）",
+      "防检测浏览器（CloakBrowser）",
+    ]);
+
+    // Device dropdown offers only Windows models, never iPhone or MacBook/Apple M*
+    const deviceSelect = screen.getByLabelText("设备型号") as HTMLSelectElement;
+    expect(deviceSelect.value).toBe("win_desktop_uhd_770_1080");
+    const deviceOptionNames = within(deviceSelect).getAllByRole("option").map((o) => o.textContent ?? "");
+    expect(deviceOptionNames.some((n) => /iPhone|MacBook|iMac|Mac mini|Mac Studio/i.test(n))).toBe(false);
+    expect(deviceOptionNames.some((n) => n.includes("Windows 台式机 · Intel UHD 770"))).toBe(true);
+
+    // GPU preset dropdown offers only Windows D3D11 GPUs, never Apple M1..M5
+    const gpuPresetSelect = screen.getByLabelText("GPU 预设");
+    const gpuOptionNames = within(gpuPresetSelect)
+      .getAllByRole("option")
+      .map((o) => o.textContent ?? "")
+      .filter((n) => n !== "选择预设…");
+    expect(gpuOptionNames.length).toBeGreaterThan(0);
+    expect(gpuOptionNames.every((n) => !n.startsWith("Apple "))).toBe(true);
+
+    // Screen follows host 1920x1080 display by default; extensions placeholder uses Windows backslash path
+    expect(screen.getByRole("combobox", { name: "分辨率" })).toHaveValue("real");
+    expect(screen.getByRole("option", { name: "跟随电脑屏幕 1920 × 1080（推荐）" })).toBeInTheDocument();
+    expect(screen.getByPlaceholderText(/C:\\Extensions\\MyExtension/)).toBeInTheDocument();
+
+    await expectNoAxeViolations(container);
+
+    setName("Windows 主力店 #1");
+    const body = await create(fetchMock);
+    expect(body).toMatchObject({
+      name: "Windows 主力店 #1",
+      platform: "windows",
+      browser_engine: "cloakbrowser",
+      device_profile: "win_desktop_uhd_770_1080",
+      screen_width: 1920,
+      screen_height: 1080,
+      hardware_concurrency: 16,
+      device_memory: 8,
+      gpu_vendor: "Google Inc. (Intel)",
+      fingerprint_options: {
+        noise: false,
+        storage_quota_mb: 50000,
+        portable_cookies: true,
+      },
+    });
+    expect(body.gpu_renderer).toContain("Direct3D11");
+    expect(body.gpu_renderer).not.toContain("Apple");
+  });
+
+  it("creates Windows nursery profiles (/nursery/new) with Windows D3D11 defaults and switches cleanly to native_windows for system_chrome", async () => {
+    const { fetchMock } = await openEditor("/nursery/new", "windows", [1920, 1080]);
+    expect(screen.getByLabelText("设备型号")).toHaveValue("win_desktop_uhd_770_1080");
+
+    fireEvent.change(screen.getByLabelText("浏览器"), { target: { value: "system_chrome" } });
+    expect(screen.getByLabelText("设备型号")).toHaveValue("native_windows");
+
+    fireEvent.change(screen.getByLabelText("浏览器"), { target: { value: "cloakbrowser" } });
+    expect(screen.getByLabelText("设备型号")).toHaveValue("win_desktop_uhd_770_1080");
+
+    setName("Gmail Windows 产房-1");
+    const body = await create(fetchMock);
+    expect(body).toMatchObject({
+      name: "Gmail Windows 产房-1",
+      group_name: "Gmail 专用产房",
+      platform: "windows",
+      device_profile: "win_desktop_uhd_770_1080",
+      browser_engine: "cloakbrowser",
+    });
+  });
+
+  it("explains with a warning banner when an imported iOS profile is opened on a Windows host and coerces it to Windows desktop", async () => {
+    profiles = [
+      makeProfile({
+        ...EXISTING,
+        platform: "ios",
+        device_profile: "iphone_15",
+        browser_engine: "webkit",
+        screen_width: 393,
+        screen_height: 852,
+      }),
+    ];
+    const { container } = await openEditor("/profiles/profile-1/edit", "windows", [1920, 1080]);
+    expect(screen.getByText("iPhone（iOS）环境仅支持在 macOS 上运行")).toBeInTheDocument();
+    expect(screen.getByText(/当前电脑是 Windows，不支持 Apple WebKit 手机环境/)).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /Apple WebKit/ })).not.toBeInTheDocument();
+    await expectNoAxeViolations(container);
+  });
+});

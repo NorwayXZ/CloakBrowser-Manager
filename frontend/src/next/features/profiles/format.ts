@@ -293,8 +293,12 @@ export function platformLabel(profile: Pick<Profile, "platform">): string {
 /** The device line of the list: the seed's device, else the chosen model, else the OS alone. */
 export function deviceText(profile: Profile): string {
   if (profile.seed_device?.applies) return seedDeviceLabel(profile) ?? "首次打开后显示设备";
+  if (profile.device_profile) {
+    const preset = DEVICE_PROFILES.find((item) => item.id === profile.device_profile);
+    if (preset) return preset.name;
+  }
   // An iPhone shows as its model ("iPhone 15"), not as the preset id.
-  if (profile.platform === "ios") return DEVICE_PROFILES.find((preset) => preset.id === profile.device_profile)?.name ?? "iPhone";
+  if (profile.platform === "ios") return "iPhone";
   return profile.device_profile || platformLabel(profile);
 }
 
@@ -307,7 +311,11 @@ export function screenText(profile: Profile): string {
     }
     return `${profile.screen_width} × ${profile.screen_height}`;
   }
-  const followsDisplay = profile.browser_engine !== "system_chrome" && (profile.fingerprint_options?.screen ?? "real") === "real" && profile.platform === "macos";
+  const followsDisplay =
+    profile.browser_engine !== "system_chrome" &&
+    (profile.platform === "macos"
+      ? (profile.fingerprint_options?.screen ?? "real") === "real"
+      : profile.fingerprint_options?.screen === "real");
   return followsDisplay ? "跟随电脑屏幕" : `${profile.screen_width} × ${profile.screen_height}`;
 }
 

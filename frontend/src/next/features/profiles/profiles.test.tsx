@@ -1,7 +1,8 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetConnectionForTests } from "../../shared/api/connection";
-import { expectNoAxeViolations, mockFetch, renderApp, shellRoutes, type MockRoute } from "../../test/utils";
+import { formatShortcut } from "../../shared/lib/hotkeys";
+import { expectNoAxeViolations, mockFetch, renderApp, shellRoutes, STATUS, type MockRoute } from "../../test/utils";
 import { makeProfile } from "./testing";
 import type { Preflight, Profile } from "./types";
 
@@ -963,7 +964,9 @@ describe("nursery isolation", () => {
       });
     });
     expect(await screen.findByText("已切换代理并同步「Amazon Seller #1」指纹")).toBeInTheDocument();
-    expect(await within(row("Amazon Seller #1")).findByText("203.0.113.88")).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    const updatedRow = await screen.findByRole("row", { name: "Amazon Seller #1" });
+    expect(await within(updatedRow).findByText("203.0.113.88")).toBeInTheDocument();
   });
 
   it("renders IP quality / rotating-IP warnings and supports two-step reset_identity when switching proxy for a new account", async () => {
@@ -1223,7 +1226,9 @@ describe("homepage inline name, exit proxy & IP rotation dashboard", () => {
       expect(posts).toHaveLength(1);
       expect(bodyOf(posts[0])).toMatchObject({ proxy: "socks5://ca:pw@107.127.25.30:1080", proxy_id: "p-ca" });
     });
-    expect(await within(row("Amazon Seller #1")).findByText("107.127.25.30")).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    const updatedRow = await screen.findByRole("row", { name: "Amazon Seller #1" });
+    expect(await within(updatedRow).findByText("107.127.25.30")).toBeInTheDocument();
   });
 
   it("navigates to the dedicated IP rotation page on clicking 一键换 IP and only rotates after clicking 开始换 IP on that page", async () => {
@@ -1434,6 +1439,135 @@ describe("homepage inline name, exit proxy & IP rotation dashboard", () => {
       expect(table.querySelectorAll("tr[data-row]").length).toBeLessThanOrEqual(22);
     } finally {
       clientHeightSpy.mockRestore();
+    }
+  });
+});
+
+describe("Windows host parity on homepage and nursery", () => {
+  const WINDOWS_STATUS: MockRoute = {
+    path: "/api/status",
+    respond: { ...STATUS, host_os: "windows", host_screen: [1920, 1080] },
+  };
+
+  it("hides the macOS-only 手机版 / 产房分类 filter bar on /nursery when running on a Windows host with no iOS profiles", async () => {
+    profiles = [
+      makeProfile({
+        id: "n-win-1",
+        name: "Gmail Windows 产房-1",
+        group_name: "Gmail 专用产房",
+        platform: "windows",
+        device_profile: "win_desktop_uhd_770_1080",
+        screen_width: 1920,
+        screen_height: 1080,
+      }),
+    ];
+    const { container } = await renderList(
+      [
+        WINDOWS_STATUS,
+        {
+          path: "/api/profiles/n-win-1/warmup",
+          respond: { enabled: false, daily_max: 1, targets: [], warming: false, runs: [] },
+        },
+      ],
+      "/nursery",
+    );
+
+    expect(await screen.findByRole("heading", { name: "产房" })).toBeInTheDocument();
+    expect(await screen.findByText("Gmail Windows 产房-1")).toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "产房分类" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /手机版/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "暖一轮「Gmail Windows 产房-1」" })).toBeInTheDocument();
+    await expectNoAxeViolations(container);
+  });
+
+  it("renders ungrouped homepage isolation, 145 seat-free badge, recent activity pills, Windows device preset names, and Ctrl shortcuts cleanly on Windows", async () => {
+    const platformSpy = vi.spyOn(window.navigator, "platform", "get").mockReturnValue("Win32");
+    const uaSpy = vi
+      .spyOn(window.navigator, "userAgent", "get")
+      .mockReturnValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/145.0.0.0 Safari/537.36");
+    try {
+      expect(formatShortcut("mod+n")).toBe("Ctrl+N");
+      expect(formatShortcut("mod+f")).toBe("Ctrl+F");
+
+      profiles = [
+        makeProfile({
+          id: "win-pro",
+          name: "Windows 主力店",
+          group_name: "未分组",
+          platform: "windows",
+          device_profile: "win_desktop_uhd_770_1080",
+          browser_engine: "cloakbrowser",
+          kernel_version: "158.0.8127.36.1",
+          fingerprint_options: { screen: "real", noise: false, portable_cookies: true },
+          last_opened_at: "2026-12-16T12:00:00Z",
+        }),
+        makeProfile({
+          id: "win-145",
+          name: "Windows 145 多开号",
+          group_name: "未分组",
+          platform: "windows",
+          device_profile: "win_laptop_iris_xe_1920",
+          browser_engine: "cloakbrowser",
+          kernel_version: "145.0.7632.109.2",
+          screen_width: 1920,
+          screen_height: 1200,
+          last_opened_at: "2026-12-10T08:00:00Z",
+          last_edited_at: "2026-12-16T14:00:00Z",
+        }),
+        makeProfile({
+          id: "win-grouped",
+          name: "美国专线店",
+          group_name: "美国账号",
+          platform: "windows",
+          device_profile: "win_desktop_rtx_4060_1440",
+        }),
+      ];
+
+      const { container } = await renderList([
+        WINDOWS_STATUS,
+        {
+          path: /^\/api\/license\/seat/,
+          respond: {
+            tier: "free",
+            plan: "free",
+            active: 0,
+            limit: 1,
+            local_running: 0,
+            local_headless: 0,
+            releasing: false,
+            can_open_now: true,
+            state: "ready",
+            label: "名额空闲 0/1 · 可立即开窗",
+            detail: "本地与云端授权名额均已空闲。",
+          },
+        },
+      ]);
+
+      // Homepage shows ungrouped Windows profiles only; grouped profile stays in its group tab
+      expect(screen.queryByRole("row", { name: "美国专线店" })).not.toBeInTheDocument();
+      const proRow = row("Windows 主力店");
+      const ossRow = row("Windows 145 多开号");
+
+      // Human-readable Windows preset names + 跟随电脑屏幕
+      expect(within(proRow).getByText("Windows 台式机 · Intel UHD 770 · 1920×1080")).toBeInTheDocument();
+      expect(within(proRow).getByText("Windows · 跟随电脑屏幕 · 时区跟随 IP")).toBeInTheDocument();
+      expect(proRow).toHaveAttribute("data-recent", "opened");
+      expect(within(proRow).getByText("最近打开")).toBeInTheDocument();
+
+      // 145 open-source CloakBrowser shows 不占名额 badge + 最近修改
+      expect(ossRow).toHaveAttribute("data-seat-free", "true");
+      expect(within(ossRow).getByText("不占名额")).toBeInTheDocument();
+      expect(within(ossRow).getByText(/防检测浏览器 · 145 开源多开/)).toBeInTheDocument();
+      expect(ossRow).toHaveAttribute("data-recent", "edited");
+      expect(within(ossRow).getByText("最近修改")).toBeInTheDocument();
+
+      // License seat indicator renders cleanly
+      expect(await screen.findByRole("button", { name: /名额空闲 0\/1 · 可立即开窗/ })).toBeInTheDocument();
+
+      await expectNoAxeViolations(container);
+    } finally {
+      platformSpy.mockRestore();
+      uaSpy.mockRestore();
     }
   });
 });

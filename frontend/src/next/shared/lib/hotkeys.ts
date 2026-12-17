@@ -1,15 +1,23 @@
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 
-export const IS_MAC = typeof navigator !== "undefined" && /mac/i.test(`${navigator.platform} ${navigator.userAgent}`);
+export function isMacClient(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent ?? "";
+  if (/iphone|ipad|ipod/i.test(ua)) return false;
+  return /mac/i.test(`${navigator.platform ?? ""} ${ua}`);
+}
+
+export const IS_MAC = isMacClient();
 
 /** "mod+1" → "⌘1" on macOS, "Ctrl+1" elsewhere. */
 export function formatShortcut(combo: string): string {
+  const mac = isMacClient();
   return combo
     .split("+")
     .map((part) => {
-      if (part === "mod") return IS_MAC ? "⌘" : "Ctrl+";
-      if (part === "shift") return IS_MAC ? "⇧" : "Shift+";
-      if (part === "enter") return IS_MAC ? "↩" : "Enter";
+      if (part === "mod") return mac ? "⌘" : "Ctrl+";
+      if (part === "shift") return mac ? "⇧" : "Shift+";
+      if (part === "enter") return mac ? "↩" : "Enter";
       if (part === "esc") return "Esc";
       return part.length === 1 ? part.toUpperCase() : part;
     })
@@ -27,7 +35,7 @@ export function matchesCombo(event: KeyboardEvent, combo: string): boolean {
   const key = parts[parts.length - 1] ?? "";
   const wantMod = parts.includes("mod");
   const wantShift = parts.includes("shift");
-  const mod = IS_MAC ? event.metaKey : event.ctrlKey;
+  const mod = isMacClient() ? event.metaKey : event.ctrlKey;
   if (wantMod !== mod) return false;
   // "?" is shift+/ on most layouts: compare the produced character, ignore shift.
   if (key.length === 1 && !/[a-z0-9]/i.test(key)) return event.key === key;

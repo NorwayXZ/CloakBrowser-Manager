@@ -944,4 +944,63 @@ describe("settings › about and update", () => {
     expect(await screen.findByText("当前目录有未提交的修改，没有拉取。")).toBeInTheDocument();
     expect(screen.getByText("检查更新失败")).toBeInTheDocument();
   });
+
+  it("adapts update, tray, kernel seat-free, backup Explorer hint, and PowerShell MCP snippets cleanly on a Windows host", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    mockFetch(
+      shellRoutes([
+        { path: "/api/status", respond: { ...STATUS, host_os: "windows", running_count: 0, app_version: "0.10.52" } },
+        { path: "/api/app/update", respond: updateState({ phase: "restarting", label: "正在安装，应用会自动重启", target: "0.10.53" }) },
+      ]),
+    );
+    const first = renderApp("/settings/about");
+    expect(await screen.findByText("Windows")).toBeInTheDocument();
+    await vi.advanceTimersByTimeAsync(181_000);
+    expect(await screen.findByText(/请从系统托盘确认应用是否在运行/)).toBeInTheDocument();
+    expect(screen.queryByText(/菜单栏/)).not.toBeInTheDocument();
+    vi.useRealTimers();
+    await expectNoAxeViolations(first.container);
+    first.unmount();
+
+    mockFetch(
+      shellRoutes([
+        { path: "/api/status", respond: { ...STATUS, host_os: "windows", running_count: 0, app_version: "0.10.52" } },
+        {
+          path: "/api/kernel",
+          respond: overview({
+            platform: "windows-x64",
+            cache_dir: "C:\\Users\\me\\AppData\\Local\\cloakbrowser",
+          }),
+        },
+        { path: "/api/backups", respond: { backups: [], location: "C:\\Users\\me\\AppData\\Local\\CloakBrowser Manager\\backups" } },
+        { path: "/api/backups/auto", respond: { enabled: false, interval_days: 7, keep: 4, copy_dir: null, default_copy_dir: "C:\\Backups", last_at: null, next_due_at: null, last_error: null, last_copy: null, waiting_for_browsers: false } },
+        { path: "/api/profiles", respond: [] },
+        { path: "/api/profiles/trash", respond: [] },
+        { path: "/api/settings/mcp", respond: { mode: "automation" } },
+        { path: "/api/agent/tokens", respond: { enforced: true, scopes: ["read"], tokens: [] } },
+        { path: "/api/mcp/audit", respond: [] },
+      ]),
+    );
+
+    const kernelView = renderApp("/settings/kernel");
+    expect(await screen.findByText("windows-x64")).toBeInTheDocument();
+    expect(screen.getByText("不占名额")).toBeInTheDocument();
+    await expectNoAxeViolations(kernelView.container);
+    kernelView.unmount();
+
+    const dataView = renderApp("/settings/data");
+    const revealBtn = await screen.findByRole("button", { name: "打开备份文件夹" });
+    expect(revealBtn.getAttribute("title")).toContain("在资源管理器中打开");
+    expect(revealBtn.getAttribute("title")).not.toContain("访达");
+    await expectNoAxeViolations(dataView.container);
+    dataView.unmount();
+
+    const agentView = renderApp("/settings/agent");
+    fireEvent.mouseDown(await screen.findByRole("tab", { name: "Codex" }), { button: 0 });
+    expect(screen.getByLabelText("Codex配置")).toHaveTextContent('$env:CLOAK_AUTH_TOKEN="<你的 AUTH_TOKEN>"');
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "命令行 / REST" }), { button: 0 });
+    expect(screen.getByLabelText("命令行 / REST配置")).toHaveTextContent("curl.exe -s");
+    expect(screen.getByLabelText("命令行 / REST配置")).not.toHaveTextContent("./bin/cloak");
+    await expectNoAxeViolations(agentView.container);
+  });
 });
