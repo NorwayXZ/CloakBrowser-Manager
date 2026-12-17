@@ -309,6 +309,11 @@ def ensure_webkit_installed_sync() -> Path:
     driver_node, driver_cli = compute_driver_executable()
     driver_env = {**get_driver_env(), "PLAYWRIGHT_BROWSERS_PATH": str(cache)}
     logger.info("Apple WebKit runtime not yet cached; installing via bundled Playwright driver into %s...", cache)
+    extra_kwargs = (
+        {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+        if os.name == "nt"
+        else {}
+    )
     completed = subprocess.run(
         [str(driver_node), str(driver_cli), "install", "webkit"],
         env=driver_env,
@@ -316,6 +321,7 @@ def ensure_webkit_installed_sync() -> Path:
         text=True,
         timeout=600,
         check=False,
+        **extra_kwargs,
     )
     installed = installed_webkit_dir()
     if completed.returncode != 0 or installed is None:

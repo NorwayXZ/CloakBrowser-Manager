@@ -48,6 +48,11 @@ Runner = Callable[[list[str], Path, int], CommandResult]
 
 
 def _run_command(command: list[str], cwd: Path, timeout: int) -> CommandResult:
+    extra_kwargs = (
+        {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+        if os.name == "nt" or sys.platform == "win32"
+        else {}
+    )
     completed = subprocess.run(
         command,
         cwd=cwd,
@@ -55,6 +60,7 @@ def _run_command(command: list[str], cwd: Path, timeout: int) -> CommandResult:
         capture_output=True,
         timeout=timeout,
         check=False,
+        **extra_kwargs,
     )
     return CommandResult(
         command=command,
@@ -105,10 +111,12 @@ def _check_packaged_app(log: list[str]) -> UpdateResult:
             message=f"当前版本 {current or '未知'}；暂时无法连接 GitHub 检查新版本，请稍后再试。",
         )
     if info["newer"]:
-        message = (
-            f"发现新版本 {info['latest']}（当前 {current}）。点击下方链接下载，"
-            "打开后把新 App 拖到「应用程序」覆盖旧版即可；画像、Cookie 等数据不受影响。"
+        install_hint = (
+            "运行下载的安装程序覆盖安装即可；画像、Cookie 等数据不受影响。"
+            if sys.platform == "win32" or os.name == "nt"
+            else "打开后把新 App 拖到「应用程序」覆盖旧版即可；画像、Cookie 等数据不受影响。"
         )
+        message = f"发现新版本 {info['latest']}（当前 {current}）。点击下方链接下载，{install_hint}"
     elif info["latest"]:
         message = f"当前版本 {current or '未知'} 已是最新。"
     else:

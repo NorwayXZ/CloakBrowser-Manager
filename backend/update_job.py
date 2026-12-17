@@ -121,7 +121,15 @@ class UpdateJob:
             command = ["/bin/sh", str(script)]
         elif env.platform == "win32":
             script = work / "install.cmd"
-            script.write_text(self_update.windows_install_script(pid=env.pid, installer=package, log_path=log_path))
+            script.write_text(
+                self_update.windows_install_script(
+                    pid=env.pid,
+                    installer=package,
+                    log_path=log_path,
+                    app_exe=env.running_app,
+                ),
+                encoding="utf-8",
+            )
             command = ["cmd.exe", "/c", str(script)]
         else:
             raise self_update.UpdateError("这个系统不支持一键更新。")

@@ -29,13 +29,14 @@ Three pieces fix that:
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes as wintypes
 import json
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 SESSION_KEEPER_DIRNAME = "manager-session-keeper"
 
@@ -266,26 +267,174 @@ def _darwin_profile_files_open(pid: int, profile_dir: str) -> bool | None:
     return False
 
 
+_GW_OWNER = 4
+_WM_CLOSE = 0x0010
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_STILL_ACTIVE = 259
+_ERROR_ACCESS_DENIED = 5
+_WIN32_ENUM_PROC = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)(
+    wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+)
+
+
+def _get_win32_user32() -> Any | None:
+    if sys.platform != "win32":
+        return None
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)  # type: ignore[attr-defined]
+    except (AttributeError, OSError):
+        user32 = getattr(windll, "user32", None)
+        if user32 is None:
+            return None
+    try:
+        user32.EnumWindows.argtypes = [_WIN32_ENUM_PROC, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetWindow.restype = wintypes.HWND
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.IsIconic.argtypes = [wintypes.HWND]
+        user32.IsIconic.restype = wintypes.BOOL
+        user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.PostMessageW.restype = wintypes.BOOL
+    except (AttributeError, TypeError):
+        pass
+    return user32
+
+
+def _get_win32_kernel32() -> Any | None:
+    if sys.platform != "win32":
+        return None
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:
+        return None
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    except (AttributeError, OSError):
+        kernel32 = getattr(windll, "kernel32", None)
+        if kernel32 is None:
+            return None
+    try:
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+    except (AttributeError, TypeError):
+        pass
+    return kernel32
+
+
+def _win32_process_alive(pid: int, *, kernel32: Any | None = None) -> bool | None:
+    if pid <= 0:
+        return False
+    k32 = _get_win32_kernel32() if kernel32 is None else kernel32
+    if k32 is None:
+        return None
+    try:
+        handle = k32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    except (AttributeError, OSError):
+        return None
+    if not handle:
+        err = ctypes.get_last_error() if hasattr(ctypes, "get_last_error") else 0
+        if not err and hasattr(k32, "GetLastError"):
+            err = int(k32.GetLastError())
+        return True if err == _ERROR_ACCESS_DENIED else False
+    try:
+        code = wintypes.DWORD(0)
+        if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return True
+        return int(code.value) == _STILL_ACTIVE
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _win32_toplevel_windows(
+    pid: int,
+    *,
+    user32: Any | None = None,
+    kernel32: Any | None = None,
+) -> list[Any] | None:
+    """Return visible or minimized unowned top-level HWNDs for ``pid`` on Windows.
+
+    Note: ``IsWindowVisible`` remains ``TRUE`` for minimized taskbar windows on
+    Win32 (``WS_VISIBLE`` stays set while ``WS_MINIMIZE`` is active), and we
+    additionally check ``IsIconic`` so minimized browser windows are never
+    misidentified as closed, while hidden helper windows (IME / message-only)
+    are excluded.
+    """
+    if pid <= 0:
+        return None
+    u32 = _get_win32_user32() if user32 is None else user32
+    if u32 is None:
+        return None
+
+    matched: list[Any] = []
+
+    def _on_window(hwnd: Any, _lparam: int) -> bool:
+        if not hwnd:
+            return True
+        win_pid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
+        if int(win_pid.value) != pid:
+            return True
+        owner = u32.GetWindow(hwnd, _GW_OWNER)
+        if owner:
+            return True
+        is_iconic = bool(u32.IsIconic(hwnd)) if hasattr(u32, "IsIconic") else False
+        if bool(u32.IsWindowVisible(hwnd)) or is_iconic:
+            matched.append(hwnd)
+        return True
+
+    cb = _WIN32_ENUM_PROC(_on_window)
+    try:
+        ok = bool(u32.EnumWindows(cb, 0))
+    except (AttributeError, OSError):
+        return None
+    if not ok and not matched:
+        return None
+    if matched:
+        return matched
+    alive = _win32_process_alive(pid, kernel32=kernel32)
+    if alive is False:
+        return None
+    return []
+
+
 def profile_files_open(
     pid: int,
     user_data_dir: Path,
     *,
     runner: Callable[..., subprocess.CompletedProcess] | None = None,
 ) -> bool | None:
-    """Whether the browser still holds files in its profile folder; None if unknown.
+    """Whether the browser still has an open profile/window; None if unknown.
 
     False while the process runs means every window of the profile is closed.
     On macOS, uses in-process ``libproc`` syscalls by default (0 subprocesses,
     <0.05 ms per check instead of spawning ``lsof`` thousands of times an hour).
+    On Windows, inspects visible/minimized top-level Win32 windows of ``pid``
+    via ``user32.EnumWindows`` and never spawns ``lsof`` or ``libproc``.
     """
     profile_dir = os.path.realpath(user_data_dir / "Default") + os.sep
     if runner is None and sys.platform == "darwin":
         fast = _darwin_profile_files_open(pid, profile_dir)
         if fast is not None:
             return fast
+    if runner is None and sys.platform == "win32":
+        hwnds = _win32_toplevel_windows(pid)
+        return None if hwnds is None else len(hwnds) > 0
     exec_runner = subprocess.run if runner is None else runner
+    run_kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 10}
+    if runner is None and os.name == "nt":
+        run_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     try:
-        result = exec_runner(["lsof", "-p", str(pid), "-Fn"], capture_output=True, text=True, timeout=10)
+        result = exec_runner(["lsof", "-p", str(pid), "-Fn"], **run_kwargs)
     except (OSError, subprocess.SubprocessError):
         return None
     if result.returncode not in (0, 1):
@@ -293,12 +442,35 @@ def profile_files_open(
     return any(line.startswith("n" + profile_dir) for line in result.stdout.splitlines())
 
 
-def request_app_quit(pid: int) -> bool:
-    """Ask the macOS app with this PID to quit, as ⌘Q does; False if it cannot be asked.
+def _request_windows_app_quit(pid: int) -> bool:
+    """Post ``WM_CLOSE`` to top-level windows of ``pid`` so Chromium flushes cookies and exits cleanly."""
+    u32 = _get_win32_user32()
+    if u32 is None:
+        return False
+    hwnds = _win32_toplevel_windows(pid, user32=u32)
+    if not hwnds:
+        return False
+    posted = 0
+    for hwnd in hwnds:
+        try:
+            if u32.PostMessageW(hwnd, _WM_CLOSE, 0, 0):
+                posted += 1
+        except OSError:
+            continue
+    return posted > 0
 
-    Only that process is asked; it closes its profile (cookies, LocalStorage
-    and the session are written) and its helper processes exit with it.
+
+def request_app_quit(pid: int) -> bool:
+    """Ask the browser with this PID to quit gracefully; False if it cannot be asked.
+
+    On macOS, sends ``[NSRunningApplication terminate]`` (as ⌘Q does).
+    On Windows, posts ``WM_CLOSE`` to ``pid``'s top-level browser windows so
+    Chromium flushes ``Default\\Network\\Cookies``, ``Local Storage``, and
+    ``Preferences`` (``exit_type: "Normal"``) instead of being hard-killed by
+    Win32 ``TerminateProcess``.
     """
+    if sys.platform == "win32":
+        return _request_windows_app_quit(pid)
     if sys.platform != "darwin":
         return False
     try:

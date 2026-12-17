@@ -17,16 +17,21 @@ Startup also keeps rotating database snapshots in ``backups/auto/``.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
 import sqlite3
 import tempfile
+import time
 import zipfile
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
+
+logger = logging.getLogger(__name__)
 
 BACKUP_FORMAT = 1
 MANIFEST_NAME = "manifest.json"
@@ -45,6 +50,7 @@ AUTO_SNAPSHOT_RE = re.compile(r"^profiles-\d{8}-\d{6}(-\d+)?\.db$")
 _SKIPPED_DIRS = frozenset({
     "Cache",
     "cache",
+    "Cache_Data",
     "Code Cache",
     "Media Cache",
     "Application Cache",
@@ -123,9 +129,48 @@ def _unique_path(directory: Path, stem: str, suffix: str) -> Path:
     return candidate
 
 
+_CRITICAL_PROFILE_FILES = frozenset({"Cookies", "Preferences", "Local State"})
+
+
+def _sqlite_ro_uri(path: Path) -> str:
+    return f"{path.resolve().as_uri()}?mode=ro"
+
+
+def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 5, delay: float = 0.05) -> None:
+    """Atomically replace ``dst`` with ``src``, tolerating brief Windows AV scan locks."""
+    for attempt in range(attempts):
+        try:
+            src.replace(dst)
+            return
+        except PermissionError:
+            if attempt >= attempts - 1:
+                raise
+            time.sleep(delay)
+
+
+def _write_archive_file(archive: zipfile.ZipFile, path: Path, arcname: str) -> None:
+    """Write ``path`` into ``archive``, retrying or skipping transient Windows locks on non-core files."""
+    for attempt in range(3):
+        try:
+            archive.write(path, arcname)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError as exc:
+            if attempt < 2:
+                time.sleep(0.05)
+                continue
+            if path.name in _CRITICAL_PROFILE_FILES:
+                raise BackupError(
+                    f"核心登录数据文件 {path.name} 仍被系统或浏览器占用，请关闭所有浏览器后重试。"
+                ) from exc
+            logger.warning("Skipping transiently locked profile file during backup: %s (%s)", path, exc)
+            return
+
+
 def _snapshot_sqlite(source: Path, target: Path) -> None:
     """Copy a live WAL database consistently into a standalone DELETE-journal snapshot."""
-    src = sqlite3.connect(f"file:{source}?mode=ro", uri=True)
+    src = sqlite3.connect(_sqlite_ro_uri(source), uri=True)
     try:
         dst = sqlite3.connect(str(target))
         try:
@@ -197,9 +242,10 @@ def slim_backup_archive(zip_path: Path) -> tuple[int, int]:
             names = set(verify_zf.namelist())
             if MANIFEST_NAME not in names or DB_NAME not in names:
                 raise BackupError("瘦身校验未通过：缺少核心数据库或清单文件")
-        os.chmod(partial, 0o600)
+        with suppress(OSError):
+            os.chmod(partial, 0o600)
         os.utime(partial, (orig_stat.st_atime, orig_stat.st_mtime))
-        partial.replace(zip_path)
+        _replace_with_retry(partial, zip_path)
     except BaseException:
         partial.unlink(missing_ok=True)
         raise
@@ -219,7 +265,7 @@ def _iter_profile_files(profiles_root: Path):
 
 
 def _profile_ids(db_path: Path) -> list[str]:
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True)
     try:
         return [row[0] for row in conn.execute("SELECT id FROM profiles")]
     finally:
@@ -285,9 +331,10 @@ def create_full_backup(data_dir: Path, app_version: str | None = None, origin: s
                     if not profile_dir.is_dir():
                         continue
                     for path, relative in _iter_profile_files(profile_dir):
-                        archive.write(path, f"{PROFILES_DIR}/{profile_id}/{relative}")
-            os.chmod(partial, 0o600)
-            partial.replace(target)
+                        _write_archive_file(archive, path, f"{PROFILES_DIR}/{profile_id}/{relative}")
+            with suppress(OSError):
+                os.chmod(partial, 0o600)
+            _replace_with_retry(partial, target)
         except BaseException:
             partial.unlink(missing_ok=True)
             raise
@@ -346,7 +393,7 @@ def resolve_backup(data_dir: Path, kind: str, name: str) -> Path:
 
 def _validate_sqlite(path: Path) -> None:
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        conn = sqlite3.connect(_sqlite_ro_uri(path), uri=True)
         try:
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             result = conn.execute("PRAGMA integrity_check").fetchone()

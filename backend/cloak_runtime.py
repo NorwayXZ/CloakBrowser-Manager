@@ -135,7 +135,12 @@ def _executable_inside_kernel_dir(kernel_dir: Path) -> Path | None:
             kernel_dir / "chrome",
         )
     elif sys.platform == "win32":
-        candidates = (kernel_dir / "chrome.exe", kernel_dir / "chrome")
+        candidates = (
+            kernel_dir / "chrome.exe",
+            kernel_dir / "chrome-win64" / "chrome.exe",
+            kernel_dir / "chrome-win" / "chrome.exe",
+            kernel_dir / "chrome",
+        )
     else:
         candidates = (kernel_dir / "chrome",)
     for exe in candidates:
@@ -147,13 +152,29 @@ def _executable_inside_kernel_dir(kernel_dir: Path) -> Path | None:
     return None
 
 
+def candidate_kernel_cache_dirs(cache_dir: Path) -> list[Path]:
+    """Return kernel cache roots to scan (primary ``cache_dir`` plus ``%LOCALAPPDATA%\\cloakbrowser`` on Windows)."""
+    roots = [cache_dir]
+    if (sys.platform == "win32" or os.name == "nt") and not os.environ.get("CLOAKBROWSER_CACHE_DIR"):
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            alt = Path(local_app_data) / "cloakbrowser"
+            try:
+                if alt.is_dir() and alt.resolve() != cache_dir.resolve():
+                    roots.append(alt)
+            except OSError:
+                pass
+    return roots
+
+
 def _scan_installed_kernels(
     cache_dir: Path,
     prefer_pro: bool,
     *,
     use_cache: bool = True,
 ) -> list[tuple[int, tuple[int, ...], str, Path]]:
-    cache_key = (os.fspath(cache_dir), prefer_pro)
+    roots = candidate_kernel_cache_dirs(cache_dir)
+    cache_key = ("|".join(os.fspath(r) for r in roots), prefer_pro)
     now = time.monotonic()
     if use_cache:
         cached = _KERNEL_SCAN_CACHE.get(cache_key)
@@ -161,23 +182,28 @@ def _scan_installed_kernels(
             return cached[1]
 
     installed: list[tuple[int, tuple[int, ...], str, Path]] = []
-    try:
-        entries = list(cache_dir.iterdir())
-    except OSError:
-        return []
+    seen_names: set[str] = set()
+    for root in roots:
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            continue
 
-    for entry in entries:
-        match = _INSTALLED_KERNEL_RE.fullmatch(entry.name)
-        if not match or not entry.is_dir():
-            continue
-        exe = _executable_inside_kernel_dir(entry)
-        if exe is None:
-            continue
-        ver_str = match.group(1)
-        is_pro = bool(match.group(2))
-        pro_rank = 1 if is_pro == prefer_pro else 0
-        ver_tuple = tuple(int(p) for p in ver_str.split("."))
-        installed.append((pro_rank, ver_tuple, ver_str, exe))
+        for entry in entries:
+            if entry.name in seen_names:
+                continue
+            match = _INSTALLED_KERNEL_RE.fullmatch(entry.name)
+            if not match or not entry.is_dir():
+                continue
+            exe = _executable_inside_kernel_dir(entry)
+            if exe is None:
+                continue
+            seen_names.add(entry.name)
+            ver_str = match.group(1)
+            is_pro = bool(match.group(2))
+            pro_rank = 1 if is_pro == prefer_pro else 0
+            ver_tuple = tuple(int(p) for p in ver_str.split("."))
+            installed.append((pro_rank, ver_tuple, ver_str, exe))
 
     installed.sort(key=lambda item: (item[0], item[1]), reverse=True)
     _KERNEL_SCAN_CACHE[cache_key] = (now, installed)
@@ -213,7 +239,7 @@ def resolve_cached_kernel_binary(
             cache_dir = get_cache_dir()
         except Exception:
             return None, None
-    if not cache_dir.is_dir():
+    if not any(r.is_dir() for r in candidate_kernel_cache_dirs(cache_dir)):
         return None, None
 
     if prefer_pro is None:

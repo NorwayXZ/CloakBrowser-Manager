@@ -17,7 +17,9 @@ import os
 import re
 import sqlite3
 import struct
+import tempfile
 import threading
+import time
 from contextlib import closing
 from pathlib import Path
 
@@ -67,6 +69,13 @@ _BINARYCOOKIES_PAGE_HEADER = b"\x00\x00\x01\x00"
 _MAC_ABSOLUTE_EPOCH_OFFSET = 978_307_200.0
 _MAX_BINARYCOOKIES_BYTES = 32 * 1024 * 1024
 _WEBKIT_COOKIES_REL = ("webkit-data", "cookie.db")
+# Windows Chromium 96+ (CloakBrowser 145–159) stores cookies in Default/Network/Cookies;
+# macOS/Linux store them in Default/Cookies. Both are checked (newest mtime first).
+_CHROMIUM_COOKIES_RELS = (
+    ("Default", "Network", "Cookies"),
+    ("Default", "Cookies"),
+)
+_LOCKED_CACHE_TTL_SECONDS = 2.0
 
 CacheKey = tuple[str, int, int, int]
 IsolationResult = tuple[int, bool]
@@ -74,6 +83,8 @@ IsolationResult = tuple[int, bool]
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[CacheKey, IsolationResult] = {}
 _LAST_KEY_BY_PATH: dict[str, CacheKey] = {}
+_LAST_RESULT_BY_PATH: dict[str, IsolationResult] = {}
+_LOCKED_UNTIL_BY_PATH: dict[str, tuple[float, IsolationResult]] = {}
 
 
 def clear_cache() -> None:
@@ -81,6 +92,8 @@ def clear_cache() -> None:
     with _CACHE_LOCK:
         _CACHE.clear()
         _LAST_KEY_BY_PATH.clear()
+        _LAST_RESULT_BY_PATH.clear()
+        _LOCKED_UNTIL_BY_PATH.clear()
 
 
 def _readonly_uri(cookies_path: Path, *, immutable: bool = False) -> str:
@@ -89,18 +102,56 @@ def _readonly_uri(cookies_path: Path, *, immutable: bool = False) -> str:
 
 
 def _query_readonly(cookies_path: Path, sql: str) -> list[tuple[str, ...]]:
-    for immutable in (False, True):
+    last_exc: Exception | None = None
+    for immutable, timeout in ((False, 0.15), (True, 0.05)):
         try:
             with closing(
-                sqlite3.connect(_readonly_uri(cookies_path, immutable=immutable), uri=True, timeout=0.5)
+                sqlite3.connect(_readonly_uri(cookies_path, immutable=immutable), uri=True, timeout=timeout)
             ) as conn:
                 cursor = conn.execute(sql)
                 return cursor.fetchall()
-        except sqlite3.OperationalError:
-            if immutable:
-                raise
+        except (sqlite3.OperationalError, PermissionError) as exc:
+            last_exc = exc
             continue
-    return []
+
+    # Fallback when SQLite URI lock flags hit OS share restrictions but raw bytes are readable.
+    tmp_path: Path | None = None
+    try:
+        raw = cookies_path.read_bytes()
+        with tempfile.NamedTemporaryFile(prefix="cbm-cookies-ro-", suffix=".sqlite", delete=False) as tmp:
+            tmp.write(raw)
+            tmp_path = Path(tmp.name)
+        with closing(
+            sqlite3.connect(_readonly_uri(tmp_path, immutable=True), uri=True, timeout=0.05)
+        ) as conn:
+            return conn.execute(sql).fetchall()
+    except (OSError, sqlite3.Error):
+        if last_exc is not None:
+            raise last_exc
+        raise
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _chromium_cookie_candidates(base_dir: Path) -> list[tuple[Path, os.stat_result, int]]:
+    candidates: list[tuple[Path, os.stat_result, int]] = []
+    for rel in _CHROMIUM_COOKIES_RELS:
+        path = base_dir.joinpath(*rel)
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        if st.st_size <= 0:
+            continue
+        wal_path = Path(f"{os.fspath(path)}-wal")
+        try:
+            wal_mtime_ns = wal_path.stat().st_mtime_ns
+        except OSError:
+            wal_mtime_ns = 0
+        candidates.append((path, st, wal_mtime_ns))
+    candidates.sort(key=lambda item: max(item[1].st_mtime_ns, item[2]), reverse=True)
+    return candidates
 
 
 def _read_cstring(data: bytes, base: int, rel_offset: int, limit: int) -> str:
@@ -208,6 +259,8 @@ def _store_cache(path_key: str, cache_key: CacheKey, result: IsolationResult) ->
             _CACHE.pop(previous_key, None)
         _CACHE[cache_key] = result
         _LAST_KEY_BY_PATH[path_key] = cache_key
+        _LAST_RESULT_BY_PATH[path_key] = result
+        _LOCKED_UNTIL_BY_PATH.pop(path_key, None)
     return result
 
 
@@ -242,35 +295,53 @@ def inspect_google_cookies(user_data_dir: str | os.PathLike[str] | None) -> Isol
         return (0, False)
 
     base_dir = Path(user_data_dir)
-    cookies_path = base_dir / "Default" / "Cookies"
-    try:
-        st = cookies_path.stat()
-    except OSError:
+    candidates = _chromium_cookie_candidates(base_dir)
+    if not candidates:
         return _inspect_webkit_binarycookies(base_dir)
 
-    if st.st_size <= 0:
-        return _inspect_webkit_binarycookies(base_dir)
+    fallback_result: IsolationResult = (0, False)
+    for idx, (cookies_path, st, wal_mtime_ns) in enumerate(candidates):
+        path_key = os.fspath(cookies_path)
+        cache_key: CacheKey = (path_key, st.st_mtime_ns, wal_mtime_ns, st.st_size)
+        now_mono = time.monotonic()
 
-    wal_path = Path(f"{os.fspath(cookies_path)}-wal")
-    try:
-        wal_mtime_ns = wal_path.stat().st_mtime_ns
-    except OSError:
-        wal_mtime_ns = 0
+        with _CACHE_LOCK:
+            cached = _CACHE.get(cache_key)
+            if cached is not None:
+                if cached != (0, False) or idx == len(candidates) - 1:
+                    return cached
+                continue
+            locked_entry = _LOCKED_UNTIL_BY_PATH.get(path_key)
+            if locked_entry is not None and now_mono < locked_entry[0]:
+                return locked_entry[1]
+            previous_result = _LAST_RESULT_BY_PATH.get(path_key)
 
-    path_key = os.fspath(cookies_path)
-    cache_key: CacheKey = (path_key, st.st_mtime_ns, wal_mtime_ns, st.st_size)
+        try:
+            rows = _query_readonly(cookies_path, _METADATA_SQL)
+        except (sqlite3.Error, PermissionError, OSError, ValueError):
+            # On Windows, a running Chromium Network Service holds an exclusive
+            # Win32 share-deny lock on Default\Network\Cookies. Keep the last
+            # pre-launch inspection result rather than wiping warnings or stalling.
+            if previous_result is not None:
+                with _CACHE_LOCK:
+                    _LOCKED_UNTIL_BY_PATH[path_key] = (
+                        now_mono + _LOCKED_CACHE_TTL_SECONDS,
+                        previous_result,
+                    )
+                return previous_result
+            with _CACHE_LOCK:
+                _LOCKED_UNTIL_BY_PATH[path_key] = (
+                    now_mono + _LOCKED_CACHE_TTL_SECONDS,
+                    (0, False),
+                )
+            continue
 
-    with _CACHE_LOCK:
-        cached = _CACHE.get(cache_key)
-        if cached is not None:
-            return cached
+        result = _store_cache(path_key, cache_key, _summarize_google_rows(rows))
+        if result != (0, False) or idx == len(candidates) - 1:
+            return result
+        fallback_result = result
 
-    try:
-        rows = _query_readonly(cookies_path, _METADATA_SQL)
-    except (sqlite3.Error, OSError, ValueError):
-        return (0, False)
-
-    return _store_cache(path_key, cache_key, _summarize_google_rows(rows))
+    return fallback_result
 
 
 def has_webkit_persistent_cookies_on_disk(user_data_dir: str | os.PathLike[str] | None) -> bool:
@@ -292,20 +363,35 @@ def has_webkit_persistent_cookies_on_disk(user_data_dir: str | os.PathLike[str] 
 
 
 def has_persistent_cookies_on_disk(user_data_dir: str | os.PathLike[str] | None) -> bool:
-    """Whether ``Default/Cookies`` or ``webkit-data/cookie.db`` holds persistent cookies."""
+    """Whether ``Default/Network/Cookies``, ``Default/Cookies``, or ``webkit-data/cookie.db`` holds persistent cookies."""
     if not user_data_dir:
         return False
     base_dir = Path(user_data_dir)
-    cookies_path = base_dir / "Default" / "Cookies"
-    try:
-        st = cookies_path.stat()
-    except OSError:
-        st = None
-    if st is not None and st.st_size > 0:
-        try:
-            rows = _query_readonly(cookies_path, _PERSISTENT_EXISTS_SQL)
-            if rows:
-                return True
-        except (sqlite3.Error, OSError, ValueError):
-            pass
+    for cookies_path, st, _wal_mtime in _chromium_cookie_candidates(base_dir):
+        for attempt in range(2):
+            try:
+                rows = _query_readonly(cookies_path, _PERSISTENT_EXISTS_SQL)
+                if rows:
+                    return True
+                break
+            except PermissionError:
+                if attempt == 0:
+                    time.sleep(0.03)
+                    continue
+                if st.st_size >= 4096:
+                    return True
+            except (sqlite3.Error, OSError, ValueError):
+                if attempt == 0:
+                    time.sleep(0.03)
+                    continue
+                # On Windows, an active share-deny lock surfaces as OperationalError
+                # ("unable to open database file") when probing raw bytes also hits PermissionError.
+                try:
+                    with open(cookies_path, "rb") as probe_fh:
+                        probe_fh.read(16)
+                except PermissionError:
+                    if st.st_size >= 4096:
+                        return True
+                except OSError:
+                    pass
     return has_webkit_persistent_cookies_on_disk(base_dir)

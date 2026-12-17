@@ -19,6 +19,7 @@ import json
 import logging
 import secrets
 import shutil
+import time
 from pathlib import Path
 from typing import Any
 
@@ -244,8 +245,21 @@ def wipe_data_dir(data_dir: Path) -> int:
     except OSError:
         files = 0
     aside = data_dir.with_name(f".reset-{data_dir.name}-{secrets.token_hex(4)}")
-    data_dir.rename(aside)
-    shutil.rmtree(aside, ignore_errors=True)
-    if aside.exists():
-        logger.warning("Reset left files behind in %s", aside)
+    renamed = False
+    for attempt in range(5):
+        try:
+            data_dir.rename(aside)
+            renamed = True
+            break
+        except OSError:
+            if attempt < 4:
+                time.sleep(0.08)
+    if renamed:
+        shutil.rmtree(aside, ignore_errors=True)
+        if aside.exists():
+            logger.warning("Reset left files behind in %s", aside)
+    else:
+        shutil.rmtree(data_dir, ignore_errors=True)
+        if data_dir.exists():
+            logger.warning("Reset could not rename %s on Windows; wiped unlocked files in place", data_dir)
     return files

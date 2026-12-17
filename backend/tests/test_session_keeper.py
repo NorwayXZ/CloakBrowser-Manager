@@ -440,8 +440,14 @@ async def test_without_an_app_to_ask_sigterm_is_sent_at_once(monkeypatch):
     assert browser.signals == ["TERM"]
 
 
-def test_request_app_quit_is_macos_only(monkeypatch):
+def test_request_app_quit_returns_false_on_unsupported_platform(monkeypatch):
+    monkeypatch.setattr("backend.session_keeper.sys.platform", "linux")
+    assert request_app_quit(os.getpid()) is False
+
+
+def test_request_app_quit_ignores_windowless_pid_on_windows(monkeypatch):
     monkeypatch.setattr("backend.session_keeper.sys.platform", "win32")
+    monkeypatch.setattr("backend.session_keeper._win32_toplevel_windows", lambda *_a, **_k: [])
     assert request_app_quit(os.getpid()) is False
 
 

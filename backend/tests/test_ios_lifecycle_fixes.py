@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import struct
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -192,6 +193,7 @@ async def test_mobile_webkit_scroll_fallback_in_human_session_and_page_controlle
         await controller.scroll(broken_ctx, "wk-broken", direction="down", amount=200)
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Apple WebKit mobile runtime is macOS-only")
 @pytest.mark.asyncio
 async def test_live_headless_mobile_webkit_scroll_advances_window_scroll_y():
     from playwright.async_api import async_playwright
@@ -348,6 +350,7 @@ def test_webkit_binarycookies_google_isolation_and_cache(tmp_path: Path):
     assert google_isolation.has_persistent_cookies_on_disk(p_corrupt) is False
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Apple WebKit binarycookies only exists on macOS")
 @pytest.mark.asyncio
 async def test_live_headless_webkit_persisted_cookie_db_parsed_by_google_isolation(tmp_path: Path):
     from playwright.async_api import async_playwright

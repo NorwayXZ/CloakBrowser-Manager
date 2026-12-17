@@ -81,9 +81,11 @@ SESSION_RESTORE_ARG = "--restore-last-session"
 # the last window via red ✕ / ⌘W releases the 1-seat Pro license within ~0.6s.
 MAC_WINDOW_WATCH_START_SECONDS = 0.3
 MAC_WINDOW_WATCH_INTERVAL_SECONDS = 0.3
-# How long a macOS browser asked to quit gets to close its profile before
-# it is sent SIGTERM.
+# How long a macOS/Windows browser asked to quit gets to close its profile
+# before it is sent SIGTERM / TerminateProcess.
 MAC_GRACEFUL_QUIT_SECONDS = 15.0
+WIN_GRACEFUL_QUIT_SECONDS = 15.0
+PROCESS_WATCH_POLL_SECONDS = 0.2
 # How often a running profile's Preferences are checked for a new first
 # language, and how many identical reads in a row count as settled.
 LANGUAGE_WATCH_INTERVAL_SECONDS = 2.0
@@ -1285,8 +1287,8 @@ def _chrome_popen_kwargs(
         "stderr": subprocess.DEVNULL,
         "env": resolved_env,
     }
-    if os.name == "nt":
-        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    if os.name == "nt" or sys.platform == "win32":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
     else:
         popen_kwargs["start_new_session"] = True
     return popen_kwargs
@@ -1441,7 +1443,7 @@ def _launch_cloakbrowser_manual_process(
         raise RuntimeError(f"CloakBrowser binary was not found: {browser_path}")
 
     extra_args = list(args or [])
-    is_non_pro_binary = binary_path is not None and "-pro" not in os.fspath(binary_path)
+    is_non_pro_binary = _is_non_pro_cloak_binary(binary_path, browser_path)
     if proxy and not _has_chrome_arg(extra_args, "--proxy-server"):
         # By default the Pro license check goes direct, so cloakbrowser.dev must
         # bypass the proxy; open-source non-Pro kernels (e.g. 145) have no online
@@ -1522,6 +1524,20 @@ def _launch_cloakbrowser_manual_process(
         return process
 
 
+def _is_non_pro_cloak_binary(
+    binary_path: str | os.PathLike[str] | None,
+    resolved_path: Path | None = None,
+) -> bool:
+    """Whether a CloakBrowser executable belongs to an open-source non-Pro build (e.g. 145/146)."""
+    if binary_path is not None:
+        return "-pro" not in os.fspath(binary_path)
+    if resolved_path is not None:
+        cached_ver = _cached_binary_version(resolved_path)
+        if cached_ver is not None:
+            return not cached_ver.endswith("-pro")
+    return False
+
+
 _REAL_CHROME_MANUAL_LAUNCHER = _launch_system_chrome_manual_process
 _REAL_CLOAK_MANUAL_LAUNCHER = _launch_cloakbrowser_manual_process
 
@@ -1531,11 +1547,11 @@ async def _terminate_process_async(
     *,
     ask_to_quit: bool = True,
 ) -> None:
-    """End a browser: on macOS ask it to quit first, then SIGTERM, then SIGKILL.
+    """End a browser: on macOS/Windows ask it to quit first, then terminate, then kill.
 
     ``ask_to_quit=False`` is for a browser whose profile has already closed
-    (its last window is gone): everything is saved, and SIGTERM frees its
-    license seat at once, which a quit request at that point does not.
+    (its last window is gone): everything is saved, and SIGTERM / TerminateProcess
+    frees its license seat at once, which a quit request at that point does not.
     """
     if process is None:
         return
@@ -1546,13 +1562,18 @@ async def _terminate_process_async(
             pass
         return
     pid = getattr(process, "pid", None)
+    graceful_seconds = (
+        min(MAC_GRACEFUL_QUIT_SECONDS, WIN_GRACEFUL_QUIT_SECONDS)
+        if sys.platform == "win32" or os.name == "nt"
+        else MAC_GRACEFUL_QUIT_SECONDS
+    )
     if ask_to_quit and isinstance(pid, int) and await asyncio.to_thread(request_app_quit, pid):
         try:
-            await asyncio.to_thread(process.wait, MAC_GRACEFUL_QUIT_SECONDS)
+            await asyncio.to_thread(process.wait, graceful_seconds)
             return
         except subprocess.TimeoutExpired:
             logger.warning(
-                "Browser %s did not quit within %.0f s; sending SIGTERM", pid, MAC_GRACEFUL_QUIT_SECONDS,
+                "Browser %s did not quit within %.0f s; forcing termination", pid, graceful_seconds,
             )
     try:
         process.terminate()
@@ -2858,7 +2879,7 @@ class BrowserManager:
             if (
                 not running.headless
                 and running.seen_profile_open
-                and self.runtime.host_os == "macos"
+                and self.runtime.host_os in {"macos", "windows"}
                 and self.runtime.runtime_mode == "native"
                 and isinstance(running.user_data_dir, Path)
                 and isinstance(getattr(proc, "pid", None), int)
@@ -2868,7 +2889,8 @@ class BrowserManager:
                 )
                 if files_open is False:
                     logger.info(
-                        "Reaping already-closed macOS window for profile %s immediately",
+                        "Reaping already-closed %s window for profile %s immediately",
+                        self.runtime.host_os,
                         pid,
                     )
                     await self.stop(pid, reason="关闭了浏览器窗口", profile_closed=True)
@@ -3996,7 +4018,9 @@ class BrowserManager:
             if browser_engine == "cloakbrowser":
                 launched_bin = getattr(browser_process, "_cloak_binary_path", None)
                 bin_ref = launched_bin if isinstance(launched_bin, Path) else profile_binary_path
-                if bin_ref is not None:
+                if profile_binary_path is not None:
+                    uses_pro_seat = "-pro" in os.fspath(profile_binary_path)
+                elif isinstance(bin_ref, Path) and _cached_binary_version(bin_ref) is not None:
                     uses_pro_seat = "-pro" in os.fspath(bin_ref)
                 else:
                     try:
@@ -4149,16 +4173,57 @@ class BrowserManager:
             logger.warning("Error closing context for %s: %s", profile_id, exc)
 
     async def _watch_process(self, profile_id: str, process: subprocess.Popen[Any]) -> None:
+        window_misses = 0
+        returncode: int | None = None
         try:
-            await asyncio.to_thread(process.wait)
+            while True:
+                polled = process.poll()
+                if isinstance(polled, int):
+                    returncode = polled
+                    with suppress(OSError, subprocess.TimeoutExpired):
+                        await asyncio.to_thread(process.wait, 0)
+                    break
+                if (
+                    self.runtime.host_os == "windows"
+                    and self.runtime.runtime_mode == "native"
+                ):
+                    live_entry = self.running.get(profile_id)
+                    proc_pid = getattr(process, "pid", None)
+                    if (
+                        isinstance(live_entry, RunningProfile)
+                        and not live_entry.headless
+                        and isinstance(live_entry.user_data_dir, Path)
+                        and isinstance(proc_pid, int)
+                    ):
+                        win_open = await asyncio.to_thread(
+                            profile_files_open, proc_pid, live_entry.user_data_dir,
+                        )
+                        if win_open is True:
+                            live_entry.seen_profile_open = True
+                            window_misses = 0
+                        elif win_open is False and live_entry.seen_profile_open:
+                            window_misses += 1
+                            if window_misses >= MAC_WINDOW_CLOSED_CHECKS:
+                                logger.info(
+                                    "Last window closed for profile %s on Windows; closing its browser",
+                                    profile_id,
+                                )
+                                await self.stop(profile_id, reason="关闭了浏览器窗口", profile_closed=True)
+                                return
+                        else:
+                            window_misses = 0
+                await asyncio.sleep(PROCESS_WATCH_POLL_SECONDS)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.debug("Process watcher failed for %s: %s", profile_id, exc)
             return
+        if returncode is None:
+            raw_rc = getattr(process, "returncode", None)
+            returncode = raw_rc if isinstance(raw_rc, int) else None
         await self._on_browser_closed(
             profile_id,
-            exit_reason=_browser_exit_reason(process.returncode),
+            exit_reason=_browser_exit_reason(returncode),
         )
 
     async def _license_route_args(
@@ -4249,7 +4314,7 @@ class BrowserManager:
         kernel that could not verify its license showed no window and quietly exited.
         Outside macOS (no lsof check) only a quick early-exit check is made.
         """
-        if not (self.runtime.host_os == "macos" and self.runtime.runtime_mode == "native"):
+        if not (self.runtime.host_os in {"macos", "windows"} and self.runtime.runtime_mode == "native"):
             await asyncio.sleep(CLOAKBROWSER_LICENSE_STARTUP_GRACE)
             _raise_if_exited(process)
             return False
@@ -4400,7 +4465,7 @@ class BrowserManager:
         if (
             not effective_profile_closed
             and running.seen_profile_open
-            and self.runtime.host_os == "macos"
+            and self.runtime.host_os in {"macos", "windows"}
             and self.runtime.runtime_mode == "native"
             and running.browser_process is not None
             and running.browser_process.poll() is None
@@ -4413,7 +4478,7 @@ class BrowserManager:
             )
             if files_open is False:
                 logger.info(
-                    "Profile %s windows already closed before dispose; using SIGTERM to free license seat immediately",
+                    "Profile %s windows already closed before dispose; terminating to free license seat immediately",
                     running.profile_id,
                 )
                 effective_profile_closed = True

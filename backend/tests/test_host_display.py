@@ -7,10 +7,11 @@ import pytest
 from backend import host_display
 
 
-def test_screen_size_is_unknown_off_macos(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(host_display.sys, "platform", "win32")
+def test_screen_size_is_unknown_on_linux(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(host_display.sys, "platform", "linux")
 
     assert host_display.primary_screen_size() is None
+    assert host_display.primary_visible_frame() is None
 
 
 def test_screen_size_rounds_points(monkeypatch: pytest.MonkeyPatch):

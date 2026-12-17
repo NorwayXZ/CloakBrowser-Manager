@@ -250,24 +250,44 @@ exit 1
 # ── Windows ─────────────────────────────────────────────────────────────────
 
 
-def windows_install_script(*, pid: int, installer: Path, log_path: Path) -> str:
+def windows_install_script(
+    *,
+    pid: int,
+    installer: Path,
+    log_path: Path,
+    app_exe: Path | None = None,
+) -> str:
     """cmd script: wait for the app to quit, then run the installer silently.
 
-    The installer starts the new version itself after a silent install.
+    Uses ``ping 127.0.0.1 -n 2 >nul`` instead of ``timeout /t 1`` because
+    Windows ``timeout.exe`` aborts immediately when stdin is redirected to NUL
+    (as in a headless background subprocess). The Inno Setup installer launches
+    the new ``CloakBrowser Manager.exe`` via ``[Run] Check: WizardSilent``, with
+    an explicit fallback start when ``app_exe`` is known.
     """
+    relaunch_block = ""
+    if app_exe is not None:
+        exe_name = app_exe.name
+        relaunch_block = (
+            "if not \"%rc%\"==\"0\" goto end\r\n"
+            "ping 127.0.0.1 -n 3 >nul\r\n"
+            f'tasklist /FI "IMAGENAME eq {exe_name}" | find /I "{exe_name}" >nul || start "" "{app_exe}"\r\n'
+        )
     return (
         "@echo off\r\n"
         f'echo %date% %time% waiting for pid {pid} >> "{log_path}"\r\n'
         "set /a n=0\r\n"
         ":wait\r\n"
-        f'tasklist /FI "PID eq {pid}" | find "{pid}" >nul || goto install\r\n'
+        f'tasklist /FI "PID eq {pid}" /FO CSV /NH | find "\\"{pid}\\"" >nul || goto install\r\n'
         "set /a n+=1\r\n"
         f"if %n% gtr {QUIT_TIMEOUT_SECONDS} goto end\r\n"
-        "timeout /t 1 /nobreak >nul\r\n"
+        "ping 127.0.0.1 -n 2 >nul\r\n"
         "goto wait\r\n"
         ":install\r\n"
         f'"{installer}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /LOG="{log_path}.installer.txt"\r\n'
-        f'echo %date% %time% installer exit %errorlevel% >> "{log_path}"\r\n'
+        "set \"rc=%errorlevel%\"\r\n"
+        f'echo %date% %time% installer exit %rc% >> "{log_path}"\r\n'
+        f"{relaunch_block}"
         ":end\r\n"
     )
 
@@ -342,10 +362,20 @@ def settle_pending(data_dir: Path, running_version: str | None) -> dict | None:
 
 
 def launch_detached(command: list[str]) -> None:
-    """Start the update script so that it outlives this process."""
-    kwargs: dict = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "close_fds": True}
-    if sys.platform == "win32":
-        kwargs["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
+    """Start the update script so that it outlives this process without flashing a console."""
+    kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform == "win32" or os.name == "nt":
+        # Note: Win32 CreateProcess rejects combining DETACHED_PROCESS with CREATE_NO_WINDOW
+        # (ERROR_INVALID_PARAMETER). CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP hides cmd.exe
+        # and all its child console tools (tasklist/find/ping) while surviving parent exit.
+        create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        kwargs["creationflags"] = create_no_window | new_group
     else:
         kwargs["start_new_session"] = True
     subprocess.Popen(command, **kwargs)

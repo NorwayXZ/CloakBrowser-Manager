@@ -10,6 +10,7 @@ import os
 import platform
 import plistlib
 import re
+import shutil
 import socket
 import ssl
 import subprocess
@@ -230,11 +231,13 @@ def set_windows_login_item(enabled: bool, executable: Path) -> None:
 
 
 def current_app_path() -> Path | None:
-    """The .app bundle this process runs from, if any."""
+    """The .app bundle (macOS) or frozen .exe (Windows) this process runs from, if any."""
     executable = Path(sys.executable).resolve()
     for parent in executable.parents:
         if parent.suffix == ".app":
             return parent
+    if sys.platform == "win32" and is_frozen() and executable.suffix.lower() == ".exe":
+        return executable
     return None
 
 
@@ -312,12 +315,21 @@ def existing_manager_action(status: Mapping[str, object], own_version: str | Non
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
 
+def _win_no_window_kwargs() -> dict[str, int]:
+    if os.name == "nt" or sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+    return {}
+
+
 def listening_pid(port: int, *, system: str | None = None, runner: Runner = subprocess.run) -> int | None:
     """PID of the process listening on 127.0.0.1:port, if the OS tools can tell."""
     system = system or platform.system()
     try:
         if system == "Windows":
-            output = runner(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=10).stdout
+            output = runner(
+                ["netstat", "-ano", "-p", "TCP"],
+                capture_output=True, text=True, timeout=10, **_win_no_window_kwargs(),
+            ).stdout
             for line in output.splitlines():
                 parts = line.split()
                 if (
@@ -345,7 +357,7 @@ def process_command(pid: int, *, system: str | None = None, runner: Runner = sub
         if system == "Windows":
             return runner(
                 ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, text=True, timeout=10, **_win_no_window_kwargs(),
             ).stdout.strip()
         return runner(["ps", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True, timeout=10).stdout.strip()
     except (OSError, subprocess.SubprocessError):
@@ -391,10 +403,11 @@ def stop_existing_manager(
 
     try:
         if system == "Windows":
-            runner(["taskkill", "/PID", str(pid)], capture_output=True, text=True, timeout=10)
+            no_win = _win_no_window_kwargs()
+            runner(["taskkill", "/PID", str(pid)], capture_output=True, text=True, timeout=10, **no_win)
             if wait_for_port(timeout / 3):
                 return True
-            runner(["taskkill", "/PID", str(pid), "/F"], capture_output=True, text=True, timeout=10)
+            runner(["taskkill", "/PID", str(pid), "/F"], capture_output=True, text=True, timeout=10, **no_win)
         else:
             kill(pid, signal.SIGTERM)
     except (OSError, subprocess.SubprocessError):
@@ -449,17 +462,56 @@ def port_is_free(port: int) -> bool:
 
 def windows_chrome_candidates(environ: Mapping[str, str] | None = None) -> tuple[Path, ...]:
     env = os.environ if environ is None else environ
-    roots = [env.get("PROGRAMFILES"), env.get("PROGRAMFILES(X86)"), env.get("LOCALAPPDATA")]
-    chrome = [Path(root) / "Google" / "Chrome" / "Application" / "chrome.exe" for root in roots if root]
+    raw_roots = [
+        env.get("PROGRAMFILES") or env.get("ProgramFiles"),
+        env.get("PROGRAMFILES(X86)") or env.get("ProgramFiles(x86)"),
+        env.get("LOCALAPPDATA") or env.get("LocalAppData"),
+    ]
+    roots: list[str] = []
+    for root in raw_roots:
+        if root and root not in roots:
+            roots.append(root)
+    if not roots and environ is None and sys.platform == "win32":
+        roots = [r"C:\Program Files", r"C:\Program Files (x86)"]
+    chrome = [Path(root) / "Google" / "Chrome" / "Application" / "chrome.exe" for root in roots]
     # Edge ships with Windows 10/11 and takes the same --app= flag, so the panel
     # gets its own window even when Chrome is not installed.
-    edge = [Path(root) / "Microsoft" / "Edge" / "Application" / "msedge.exe" for root in roots if root]
+    edge = [Path(root) / "Microsoft" / "Edge" / "Application" / "msedge.exe" for root in roots]
     return tuple(chrome + edge)
+
+
+def _windows_fallback_browsers() -> tuple[Path, ...]:
+    """Registry App Paths and PATH fallbacks for non-default Windows Chrome/Edge installs."""
+    found: list[Path] = []
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            for exe_name in ("chrome.exe", "msedge.exe"):
+                subkey = rf"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
+                for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                    try:
+                        with winreg.OpenKey(hive, subkey) as key:
+                            val, _ = winreg.QueryValueEx(key, "")
+                            if isinstance(val, str) and val.strip():
+                                found.append(Path(val.strip().strip('"')))
+                    except OSError:
+                        continue
+        except ImportError:
+            pass
+    for exe_name in ("chrome.exe", "msedge.exe"):
+        which_hit = shutil.which(exe_name)
+        if which_hit:
+            found.append(Path(which_hit))
+    return tuple(found)
 
 
 def find_chrome(candidates: tuple[Path, ...] | None = None) -> Path | None:
     if candidates is None:
-        candidates = windows_chrome_candidates() if sys.platform == "win32" else CHROME_APP_CANDIDATES
+        if sys.platform == "win32":
+            candidates = (*windows_chrome_candidates(), *_windows_fallback_browsers())
+        else:
+            candidates = CHROME_APP_CANDIDATES
     for candidate in candidates:
         if candidate.exists():
             return candidate
@@ -496,7 +548,13 @@ def open_panel(
     if runner is not None:
         runner(command)
     elif sys.platform == "win32":
-        subprocess.Popen(command, close_fds=True)  # Chrome may keep running
+        subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+        )  # Chrome/Edge may keep running; detach std handles so manager.log is never held
     else:
         subprocess.run(command, check=False)
 

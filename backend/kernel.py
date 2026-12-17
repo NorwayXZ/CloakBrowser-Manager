@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 from .cloak_runtime import (
     _version_core,
+    candidate_kernel_cache_dirs,
     inspect_cloak_runtime,
     read_profile_last_version,
     resolve_cached_kernel_binary,
@@ -291,7 +292,8 @@ def _dir_size(path: Path) -> int:
 def _bound_profile_counts(cache_dir: Path, prefer_pro: bool) -> dict[str, int]:
     """How many existing profiles (including soft-deleted ones in Trash) rely on each cached kernel."""
     counts: dict[str, int] = {}
-    if not cache_dir.is_dir():
+    roots = [r for r in candidate_kernel_cache_dirs(cache_dir) if r.is_dir()]
+    if not roots:
         return counts
     try:
         from . import database as db
@@ -300,6 +302,7 @@ def _bound_profile_counts(cache_dir: Path, prefer_pro: bool) -> dict[str, int]:
     except Exception:
         return counts
 
+    root_set = set(roots)
     for profile in profiles:
         if profile.get("browser_engine") in {"system_chrome", "webkit"}:
             continue
@@ -314,7 +317,7 @@ def _bound_profile_counts(cache_dir: Path, prefer_pro: bool) -> dict[str, int]:
         if exe is None:
             continue
         for parent in (exe, *exe.parents):
-            if parent.parent == cache_dir:
+            if parent.parent in root_set:
                 counts[parent.name] = counts.get(parent.name, 0) + 1
                 break
     return counts
@@ -326,22 +329,28 @@ def list_installed(
     *,
     profile_counts: dict[str, int] | None = None,
 ) -> list[InstalledKernel]:
-    if not cache_dir.is_dir():
+    roots = [r for r in candidate_kernel_cache_dirs(cache_dir) if r.is_dir()]
+    if not roots:
         return []
     kernels = []
-    for entry in cache_dir.iterdir():
-        match = KERNEL_DIR_RE.fullmatch(entry.name)
-        if not match or not entry.is_dir():
-            continue
-        bound_count = (profile_counts or {}).get(entry.name, 0)
-        kernels.append(InstalledKernel(
-            name=entry.name,
-            version=match.group(1),
-            pro=bool(match.group(2)),
-            size_bytes=_dir_size(entry),
-            in_use=(bool(in_use_dir) and Path(in_use_dir).name == entry.name) or bound_count > 0,
-            profiles_count=bound_count,
-        ))
+    seen_names: set[str] = set()
+    for root in roots:
+        for entry in root.iterdir():
+            if entry.name in seen_names:
+                continue
+            match = KERNEL_DIR_RE.fullmatch(entry.name)
+            if not match or not entry.is_dir():
+                continue
+            seen_names.add(entry.name)
+            bound_count = (profile_counts or {}).get(entry.name, 0)
+            kernels.append(InstalledKernel(
+                name=entry.name,
+                version=match.group(1),
+                pro=bool(match.group(2)),
+                size_bytes=_dir_size(entry),
+                in_use=(bool(in_use_dir) and Path(in_use_dir).name == entry.name) or bound_count > 0,
+                profiles_count=bound_count,
+            ))
 
     def sort_key(kernel: InstalledKernel) -> tuple[int, ...]:
         return tuple(int(part) for part in kernel.version.split("."))
@@ -459,8 +468,11 @@ def delete_kernel(name: str) -> int:
     bound_count = _bound_profile_counts(cache_dir, license_state.entitled_pro).get(name, 0)
     if bound_count > 0:
         raise KernelError(f"还有 {bound_count} 个已创建的环境保持在这个旧内核上（用于保留登录状态与指纹），不能删除。")
-    target = cache_dir / name
-    if not target.is_dir():
+    target = next(
+        (root / name for root in candidate_kernel_cache_dirs(cache_dir) if (root / name).is_dir()),
+        None,
+    )
+    if target is None:
         raise KernelError("这个内核目录已经不存在。")
     size = _dir_size(target)
     shutil.rmtree(target)

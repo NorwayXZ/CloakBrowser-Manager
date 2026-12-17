@@ -20,6 +20,8 @@ import shutil
 import socket
 import ssl
 import stat
+import subprocess
+import sys
 import urllib.error
 import urllib.request
 import zipfile
@@ -758,6 +760,9 @@ async def start_xray_proxy(
         except OSError:
             pass
     process: asyncio.subprocess.Process | None = None
+    exec_kwargs: dict[str, Any] = {}
+    if os.name == "nt" or sys.platform == "win32":
+        exec_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     try:
         process = await asyncio.create_subprocess_exec(
             str(binary),
@@ -772,6 +777,7 @@ async def start_xray_proxy(
             # AUTH_TOKEN and other secrets). See _xray_env for why Windows
             # still gets SystemRoot and friends.
             env=_xray_env(xray_asset_dir),
+            **exec_kwargs,
         )
         await _wait_for_xray(process, local_port)
     except BaseException:
