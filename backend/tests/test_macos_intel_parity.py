@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import struct
 import subprocess
 import sys
@@ -282,11 +283,12 @@ def test_webkit_ios_scripts_clamp_intel_amd_webgl_and_webgpu():
         assert "0x9246" in src and "'Apple GPU'" in src
         assert "GPUAdapterInfo" in src
 
-    node = subprocess.run(["which", "node"], capture_output=True, text=True)
-    if node.returncode == 0 and node.stdout.strip():
+    node_bin = shutil.which("node")
+    if node_bin:
         probe = r"""
+        const fs = require('fs');
         const vm = require('vm');
-        const script = process.argv[1];
+        const script = fs.readFileSync(0, 'utf8');
         function WebGLRenderingContext() {}
         WebGLRenderingContext.prototype.getSupportedExtensions = function() { return ['WEBGL_compressed_texture_s3tc', 'OES_standard_derivatives']; };
         WebGLRenderingContext.prototype.getExtension = function(n) { return n === '__cloak_brand_probe__' ? null : {}; };
@@ -335,7 +337,14 @@ def test_webkit_ios_scripts_clamp_intel_amd_webgl_and_webgpu():
           toStr: ctx.WebGLRenderingContext.prototype.getParameter.toString(),
         }));
         """
-        res = subprocess.run([node.stdout.strip(), "-e", probe, page_js], check=True, capture_output=True, text=True)
+        res = subprocess.run(
+            [node_bin, "-e", probe],
+            input=page_js,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
         out = json.loads(res.stdout.strip())
         assert out["vendor"] == "Apple Inc."
         assert out["renderer"] == "Apple GPU"

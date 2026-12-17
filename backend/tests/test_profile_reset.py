@@ -18,7 +18,7 @@ from starlette.testclient import TestClient
 
 from backend import agent_tools
 from backend import database as db
-from backend import main, profile_reset
+from backend import main, profile_reset, runtime
 
 ROOT = Path(__file__).resolve().parents[2]
 EDITOR_PRESETS = ROOT / "frontend" / "src" / "next" / "features" / "editor" / "deviceProfiles.ts"
@@ -133,7 +133,11 @@ def test_reset_macos_profile_picks_a_mac_device(app_client: TestClient):
     stored = db.get_profile(profile["id"])
     assert stored["platform"] == "macos"
     assert stored["device_profile"] != "mba_13_m1_2020"
-    assert stored["gpu_vendor"] == "Google Inc. (Apple)"
+    if runtime.detect_host_arch() == "x86_64":
+        assert stored["gpu_vendor"] in {"Google Inc. (Intel)", "Google Inc. (AMD)"}
+        assert "ANGLE Metal Renderer:" in str(stored["gpu_renderer"])
+    else:
+        assert stored["gpu_vendor"] == "Google Inc. (Apple)"
 
 
 def test_reset_of_never_opened_profile_works(app_client: TestClient):
