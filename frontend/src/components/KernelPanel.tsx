@@ -23,6 +23,23 @@ interface KernelPanelProps {
 type Notice = { tone: "success" | "info" | "error"; text: string };
 type Busy = "load" | "check" | "update" | "save" | "delete" | "license-save" | "license-remove" | null;
 
+function formatKernelPlatform(platform: string | null | undefined): string {
+  switch (platform) {
+    case "darwin-arm64":
+      return "macOS Apple Silicon (darwin-arm64)";
+    case "darwin-x64":
+      return "macOS Intel (darwin-x64)";
+    case "win32-x64":
+      return "Windows x64 (win32-x64)";
+    case "linux-x64":
+      return "Linux x64 (linux-x64)";
+    case "linux-arm64":
+      return "Linux ARM64 (linux-arm64)";
+    default:
+      return platform ?? "未知";
+  }
+}
+
 const NOTICE_STYLES: Record<Notice["tone"], { classes: string; Icon: LucideIcon }> = {
   success: { classes: "bg-emerald-50 text-emerald-800", Icon: CheckCircle2 },
   info: { classes: "bg-blue-50 text-blue-800", Icon: Info },
@@ -259,7 +276,7 @@ export function KernelPanel({ runningCount }: KernelPanelProps) {
         <dl className="grid gap-x-8 gap-y-2.5 border-t border-border bg-slate-50 px-5 py-4 text-[13px] sm:grid-cols-2">
           <MetaItem label="授权">{license.detail}</MetaItem>
           <MetaItem label="官方最新">{latest ?? "点「检查更新」查看"}</MetaItem>
-          <MetaItem label="平台">{info.platform ?? "未知"}</MetaItem>
+          <MetaItem label="平台">{formatKernelPlatform(info.platform)}</MetaItem>
           <MetaItem label="Wrapper">{info.wrapper_version ?? "未知"}（随 Manager 安装包更新）</MetaItem>
         </dl>
         <p className="px-5 py-3.5 text-xs leading-5 text-slate-500">

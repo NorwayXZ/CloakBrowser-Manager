@@ -7,6 +7,7 @@ import {
   type CookieExportFormat,
   type CookieMergeResult,
   type FingerprintOptions,
+  type HostArch,
   type HostOS,
   type Profile,
   type ProfileCreateData,
@@ -29,6 +30,7 @@ import {
   getDeviceProfilesForPlatform,
   getDevicePlatformForHost,
   platformFitsHost,
+  presetFitsHostArch,
   getDeviceProfile,
   randomFingerprintSeed,
 } from "../lib/deviceProfiles";
@@ -42,6 +44,7 @@ interface ProfileFormProps {
   onCancel: () => void;
   onDraftChange?: (data: ProfileCreateData) => void;
   hostOS?: HostOS | null;
+  hostArch?: HostArch | null;
   /** This computer's screen [width, height], when the backend can read it. */
   hostScreen?: number[] | null;
 }
@@ -176,6 +179,34 @@ const GPU_PRESETS: Record<string, { vendor: string; renderer: string }> = {
   "Apple M5 Max": {
     vendor: "Google Inc. (Apple)",
     renderer: "ANGLE (Apple, ANGLE Metal Renderer: Apple M5 Max, Unspecified Version)",
+  },
+  "macOS Intel Iris Plus Graphics": {
+    vendor: "Google Inc. (Intel)",
+    renderer: "ANGLE (Intel Inc., ANGLE Metal Renderer: Intel(R) Iris(TM) Plus Graphics, Unspecified Version)",
+  },
+  "macOS Intel UHD Graphics 630": {
+    vendor: "Google Inc. (Intel)",
+    renderer: "ANGLE (Intel Inc., ANGLE Metal Renderer: Intel(R) UHD Graphics 630, Unspecified Version)",
+  },
+  "macOS AMD Radeon Pro 5300M": {
+    vendor: "Google Inc. (AMD)",
+    renderer: "ANGLE (ATI Technologies Inc., ANGLE Metal Renderer: AMD Radeon Pro 5300M, Unspecified Version)",
+  },
+  "macOS AMD Radeon Pro 5500M": {
+    vendor: "Google Inc. (AMD)",
+    renderer: "ANGLE (ATI Technologies Inc., ANGLE Metal Renderer: AMD Radeon Pro 5500M, Unspecified Version)",
+  },
+  "macOS AMD Radeon Pro 5500 XT": {
+    vendor: "Google Inc. (AMD)",
+    renderer: "ANGLE (ATI Technologies Inc., ANGLE Metal Renderer: AMD Radeon Pro 5500 XT, Unspecified Version)",
+  },
+  "macOS AMD Radeon Pro 560X": {
+    vendor: "Google Inc. (AMD)",
+    renderer: "ANGLE (ATI Technologies Inc., ANGLE Metal Renderer: AMD Radeon Pro 560X, Unspecified Version)",
+  },
+  "macOS AMD Radeon Pro 580X": {
+    vendor: "Google Inc. (AMD)",
+    renderer: "ANGLE (ATI Technologies Inc., ANGLE Metal Renderer: AMD Radeon Pro 580X, Unspecified Version)",
   },
   "Windows Intel Iris Xe": {
     vendor: "Google Inc. (Intel)",
@@ -493,6 +524,7 @@ export function ProfileForm({
   onCancel,
   onDraftChange,
   hostOS,
+  hostArch,
   hostScreen,
 }: ProfileFormProps) {
   const isEdit = profile !== null;
@@ -587,11 +619,12 @@ export function ProfileForm({
         notes: profile.notes,
         tags: profile.tags ?? [],
       };
-      const coercedDeviceProfile = platformFitsHost(deviceProfile.platform, allowedPlatform)
+      const fitsHost = platformFitsHost(deviceProfile.platform, allowedPlatform) && presetFitsHostArch(deviceProfile, hostArch);
+      const coercedDeviceProfile = fitsHost
         ? deviceProfile
         : getDeviceProfile(getDefaultDeviceProfileId(allowedPlatform));
       setForm(
-        (platformFitsHost(baseForm.platform, allowedPlatform) && platformFitsHost(deviceProfile.platform, allowedPlatform))
+        (platformFitsHost(baseForm.platform, allowedPlatform) && fitsHost)
           ? baseForm
           : applyDeviceProfile(baseForm, coercedDeviceProfile),
       );
@@ -608,7 +641,7 @@ export function ProfileForm({
     }
     setProxyTest(null);
     setProxyTestError(null);
-  }, [allowedPlatform, hostOS, profile?.id]);
+  }, [allowedPlatform, hostArch, hostOS, profile?.id]);
 
   useEffect(() => {
     if (profile && draftProfileId === profile.id) {
@@ -738,7 +771,7 @@ export function ProfileForm({
     // An iPhone stays an iPhone: a new model, never a Mac.
     const kind: DevicePlatform = form.platform === "ios" ? "ios" : allowedPlatform;
     const defaultProfileId = getDefaultDeviceProfileId(kind);
-    const platformProfiles = getDeviceProfilesForPlatform(allowedPlatform).filter((preset) => preset.platform === kind);
+    const platformProfiles = getDeviceProfilesForPlatform(allowedPlatform, hostArch).filter((preset) => preset.platform === kind);
     const profilePool = platformProfiles.filter((preset) => (
       preset.id !== defaultProfileId && preset.id !== form.device_profile
     ));
@@ -832,11 +865,11 @@ export function ProfileForm({
     ? `跟随电脑 ${realScreen[0]} × ${realScreen[1]}`
     : `${form.screen_width ?? 1920} × ${form.screen_height ?? 1080}`;
   const selectedOsPlatform: DevicePlatform = form.platform === "ios" ? "ios" : allowedPlatform;
-  const platformProfiles = getDeviceProfilesForPlatform(allowedPlatform);
-  const visibleProfiles = getDeviceProfilesForExactPlatform(selectedOsPlatform);
-  const platformFamilies = getDeviceProfileFamiliesForExactPlatform(selectedOsPlatform);
+  const platformProfiles = getDeviceProfilesForPlatform(allowedPlatform, hostArch);
+  const visibleProfiles = getDeviceProfilesForExactPlatform(selectedOsPlatform, hostArch);
+  const platformFamilies = getDeviceProfileFamiliesForExactPlatform(selectedOsPlatform, hostArch);
   const rawSelectedDeviceProfile = getDeviceProfile(form.device_profile);
-  const selectedDeviceProfile = platformFitsHost(rawSelectedDeviceProfile.platform, allowedPlatform)
+  const selectedDeviceProfile = platformFitsHost(rawSelectedDeviceProfile.platform, allowedPlatform) && presetFitsHostArch(rawSelectedDeviceProfile, hostArch)
     ? rawSelectedDeviceProfile
     : getDeviceProfile(getDefaultDeviceProfileId(allowedPlatform));
   const rendererName = form.gpu_renderer?.split("Renderer: ")[1] ?? form.gpu_renderer;
@@ -1143,10 +1176,14 @@ export function ProfileForm({
                         onChange={(e) => handleEngineChange(e.target.value as EditableBrowserEngine)}
                       >
                         {form.platform === "ios" ? (
-                          <>
+                          currentEngine === "cloakbrowser" ? (
+                            <>
+                              <option value="webkit">苹果原生 WebKit（真 Safari 内核 · 过严风控推荐）</option>
+                              <option value="cloakbrowser">防检测浏览器（Chromium 内核 · 仅外观，建议切回 WebKit）</option>
+                            </>
+                          ) : (
                             <option value="webkit">苹果原生 WebKit（真 Safari 内核 · 过严风控推荐）</option>
-                            <option value="cloakbrowser">防检测浏览器（Chromium 内核 · 仅外观）</option>
-                          </>
+                          )
                         ) : (
                           <>
                             <option value="system_chrome">稳定原生（系统 Chrome）</option>

@@ -9,6 +9,54 @@ import { usePreferences } from "./preferences";
 import { APP_UPDATE_ACTIVE, message, settingsApi, settingsKeys, useAppUpdate, useUpdateCheck, type AppUpdateState, type UpdateCheck } from "./api";
 import { useRestartStalled } from "./updateWatcher";
 
+function formatHostSystem(hostOS?: string | null, hostArch?: string | null): string {
+  const arch = (hostArch ?? "").trim().toLowerCase();
+  if (hostOS === "macos") {
+    if (arch === "x86_64" || arch === "amd64" || arch === "x64") return "macOS (Intel x86_64)";
+    if (arch === "arm64" || arch === "aarch64") return "macOS (Apple Silicon arm64)";
+    return "macOS";
+  }
+  if (hostOS === "windows") return "Windows";
+  return hostOS ?? "未知";
+}
+
+function parseVersionParts(version?: string | null): number[] | null {
+  const match = (version ?? "").trim().match(/^v?(\d+(?:\.\d+)*)/);
+  if (!match) return null;
+  return match[1]!.split(".").map((part) => Number.parseInt(part, 10));
+}
+
+function isNewerVersion(after?: string | null, before?: string | null): boolean {
+  const a = parseVersionParts(after);
+  const b = parseVersionParts(before);
+  if (!a || !b) return false;
+  const width = Math.max(a.length, b.length);
+  for (let i = 0; i < width; i += 1) {
+    const av = a[i] ?? 0;
+    const bv = b[i] ?? 0;
+    if (av !== bv) return av > bv;
+  }
+  return false;
+}
+
+function downloadArchLabel(
+  assetKeyword?: string | null,
+  downloadUrl?: string | null,
+  hostOS?: string | null,
+  hostArch?: string | null,
+): string | null {
+  const kw = (assetKeyword ?? "").trim().toLowerCase();
+  const url = (downloadUrl ?? "").trim().toLowerCase();
+  if (kw.includes("x86_64") || url.includes("x86_64.dmg")) return "Intel x86_64";
+  if (kw.includes("arm64") || url.includes("arm64.dmg")) return "Apple Silicon arm64";
+  if (hostOS === "macos" && url.endsWith(".dmg")) {
+    const arch = (hostArch ?? "").trim().toLowerCase();
+    if (arch === "x86_64" || arch === "amd64" || arch === "x64") return "Intel x86_64";
+    if (arch === "arm64" || arch === "aarch64") return "Apple Silicon arm64";
+  }
+  return null;
+}
+
 /** 设置 › 关于与更新: versions, the update check and the packaged app's one-click update. */
 export function AboutSection() {
   const status = useManagerStatus();
@@ -20,16 +68,30 @@ export function AboutSection() {
         {status.isPending ? (
           <Skeleton className="h-16 w-full" />
         ) : (
-          <KeyValueList
-            items={[
-              { label: "Manager", value: status.data ? (status.data.app_version ? `v${status.data.app_version}` : "源码版（Git 安装）") : "读不到" },
-              { label: "浏览器内核", value: <span className="font-mono">{status.data?.binary_version || "未下载"}</span> },
-              { label: "这台电脑", value: status.data?.host_os === "macos" ? "macOS" : status.data?.host_os === "windows" ? "Windows" : (status.data?.host_os ?? "未知") },
-            ]}
-          />
+          <div className="flex flex-col gap-3">
+            <KeyValueList
+              items={[
+                { label: "Manager", value: status.data ? (status.data.app_version ? `v${status.data.app_version}` : "源码版（Git 安装）") : "读不到" },
+                { label: "浏览器内核", value: <span className="font-mono">{status.data?.binary_version || "未下载"}</span> },
+                { label: "这台电脑", value: formatHostSystem(status.data?.host_os, status.data?.host_arch) },
+              ]}
+            />
+            {status.data?.rosetta && (
+              <Banner tone="warning" title="当前正通过 Rosetta 2 运行 Intel 版本">
+                这台 Apple Silicon Mac 当前运行的是 Intel（x86_64）安装包，会带来额外性能损耗。建议安装原生 Apple Silicon（arm64）DMG；一键更新也会自动为你下载原生 Apple Silicon 版本。
+              </Banner>
+            )}
+          </div>
         )}
       </Section>
-      {status.data && <UpdateSection packaged={packaged} running={status.data.running_count} hostOS={status.data.host_os} />}
+      {status.data && (
+        <UpdateSection
+          packaged={packaged}
+          running={status.data.running_count}
+          hostOS={status.data.host_os}
+          hostArch={status.data.host_arch ?? null}
+        />
+      )}
       <LegacySwitch />
     </div>
   );
@@ -67,7 +129,17 @@ function LegacySwitch() {
   );
 }
 
-function UpdateSection({ packaged, running, hostOS }: { packaged: boolean; running: number; hostOS?: string | null }) {
+function UpdateSection({
+  packaged,
+  running,
+  hostOS,
+  hostArch,
+}: {
+  packaged: boolean;
+  running: number;
+  hostOS?: string | null;
+  hostArch?: string | null;
+}) {
   const queryClient = useQueryClient();
   const confirm = useConfirm();
   const check = useUpdateCheck();
@@ -123,9 +195,21 @@ function UpdateSection({ packaged, running, hostOS }: { packaged: boolean; runni
       }
     >
       <div className="flex flex-col gap-3">
-        <AppUpdatePanel available={check.data?.manager.download_url ? (check.data.manager.after ?? null) : null} downloadUrl={check.data?.manager.download_url ?? null} running={running} hostOS={hostOS} />
+        <AppUpdatePanel
+          available={check.data?.manager.download_url && check.data.manager.asset_matched !== false ? (check.data.manager.after ?? null) : null}
+          downloadUrl={check.data?.manager.download_url ?? null}
+          running={running}
+          hostOS={hostOS}
+        />
         {error && <Banner tone="danger" title={packaged ? "检查更新失败" : "拉取更新失败"}>{error}</Banner>}
-        {check.data && <CheckResult result={check.data} hostOS={hostOS} onDismiss={() => queryClient.setQueryData(settingsKeys.updateCheck, null)} />}
+        {check.data && (
+          <CheckResult
+            result={check.data}
+            hostOS={hostOS}
+            hostArch={hostArch}
+            onDismiss={() => queryClient.setQueryData(settingsKeys.updateCheck, null)}
+          />
+        )}
         {!check.data && !error && !busy && <p className="text-sm text-fg-2">还没有检查过。</p>}
       </div>
     </Section>
@@ -133,24 +217,40 @@ function UpdateSection({ packaged, running, hostOS }: { packaged: boolean; runni
 }
 
 /** Says what the check found, without claiming an upgrade that only needs a download or a restart. */
-function CheckResult({ result, hostOS, onDismiss }: { result: UpdateCheck; hostOS?: string | null; onDismiss: () => void }) {
+function CheckResult({
+  result,
+  hostOS,
+  hostArch,
+  onDismiss,
+}: {
+  result: UpdateCheck;
+  hostOS?: string | null;
+  hostArch?: string | null;
+  onDismiss: () => void;
+}) {
   const { manager, browser, browserError } = result;
   const isWindows = hostOS === "windows";
   const restart = manager.restart_required;
-  const checkFailed = !manager.download_url && !restart && !manager.updated && manager.after === null;
+  const newerRelease = isNewerVersion(manager.after, manager.before);
+  const assetMissing = !restart && !manager.updated && (manager.asset_matched === false || (newerRelease && !manager.download_url));
+  const hasInstallableDownload = Boolean(manager.download_url) && !assetMissing;
+  const checkFailed = !manager.download_url && !restart && !manager.updated && !assetMissing && manager.after === null;
   const managerMessage = isWindows
     ? manager.message?.replace(/打开后把新 App 拖到「应用程序」覆盖旧版即可/g, "运行下载的安装包即可覆盖升级")
     : manager.message;
-  const title = manager.download_url
-    ? `发现新版本${manager.after ? ` ${manager.after}` : ""}，需要下载安装`
-    : restart || browser?.restart_required
-      ? "已拉取更新，需要重启才生效"
-      : manager.updated || browser?.updated
-        ? "已更新"
-        : checkFailed
-          ? "未能连接 GitHub 检查新版本"
-          : "已是最新";
-  const tone = checkFailed ? "warning" : manager.download_url || restart || browser?.restart_required ? "info" : "success";
+  const title = assetMissing
+    ? `发现新版本${manager.after ? ` ${manager.after}` : ""}，当前架构暂无对应安装包`
+    : hasInstallableDownload
+      ? `发现新版本${manager.after ? ` ${manager.after}` : ""}，需要下载安装`
+      : restart || browser?.restart_required
+        ? "已拉取更新，需要重启才生效"
+        : manager.updated || browser?.updated
+          ? "已更新"
+          : checkFailed
+            ? "未能连接 GitHub 检查新版本"
+            : "已是最新";
+  const tone = checkFailed || assetMissing ? "warning" : hasInstallableDownload || restart || browser?.restart_required ? "info" : "success";
+  const archLabel = downloadArchLabel(manager.asset_keyword, manager.download_url, hostOS, hostArch);
   return (
     <Banner
       tone={tone}
@@ -159,6 +259,7 @@ function CheckResult({ result, hostOS, onDismiss }: { result: UpdateCheck; hostO
     >
       <div className="flex flex-col gap-2">
         <p className="whitespace-pre-line">{[managerMessage, browser?.message].filter(Boolean).join("\n")}</p>
+        {assetMissing && <p className="font-medium text-fg">当前架构暂无对应安装包，请前往发布页查看。</p>}
         {browserError && <p className="text-danger">内核检查失败：{browserError}</p>}
         {browser && (
           <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs">
@@ -179,7 +280,7 @@ function CheckResult({ result, hostOS, onDismiss }: { result: UpdateCheck; hostO
         {manager.download_url && !manager.updated && (
           <a className={buttonClass("secondary", "sm")} href={manager.download_url} target="_blank" rel="noreferrer">
             <Download className="h-3.5 w-3.5" aria-hidden />
-            手动下载安装包
+            {assetMissing ? "前往发布页查看" : archLabel ? `手动下载安装包（${archLabel}）` : "手动下载安装包"}
           </a>
         )}
       </div>

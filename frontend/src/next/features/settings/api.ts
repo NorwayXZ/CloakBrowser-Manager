@@ -68,6 +68,8 @@ export interface AppUpdateState {
   total?: number;
   error?: string;
   supported?: boolean;
+  asset_keyword?: string | null;
+  asset_matched?: boolean | null;
   current_version?: string | null;
   last_result?: AppUpdateResult | null;
 }

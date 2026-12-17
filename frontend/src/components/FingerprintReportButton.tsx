@@ -21,6 +21,13 @@ function issueLabel(issue: FingerprintIssue) {
   return `${scope} · ${issue.signal}`;
 }
 
+function formatEngine(engine: string | null | undefined) {
+  if (engine === "webkit") return "Apple WebKit（Safari）";
+  if (engine === "cloakbrowser") return "CloakBrowser（防检测浏览器）";
+  if (engine === "system_chrome") return "系统 Chrome 原生";
+  return engine ?? "未知";
+}
+
 function externalProbeFrom(report: FingerprintReport): ExternalNetworkProbe | null {
   const main = report.raw.main;
   if (!main || typeof main !== "object") return null;
@@ -135,7 +142,7 @@ export function FingerprintReportButton({
                   <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-3">
                     <div className="rounded-md bg-surface-2 p-3">
                       <div className="text-slate-500 mb-1">当前引擎</div>
-                      <div className="text-slate-800">{report.expected.browser_engine ?? "未知"}</div>
+                      <div className="text-slate-800">{formatEngine(report.expected.browser_engine)}</div>
                     </div>
                     <div className="rounded-md bg-surface-2 p-3">
                       <div className="text-slate-500 mb-1">预期语言</div>

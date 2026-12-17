@@ -1,7 +1,8 @@
-import type { BrowserEngine, HostOS, ProfileCreateData } from "./api";
+import type { BrowserEngine, HostArch, HostOS, ProfileCreateData } from "./api";
 
 export type DeviceProfileId = string;
 export type DevicePlatform = "macos" | "windows" | "ios";
+export type DeviceArch = "arm64" | "x86_64";
 
 export type DeviceProfileFamily =
   | "原生"
@@ -21,6 +22,7 @@ export interface DeviceProfilePreset {
   family: DeviceProfileFamily;
   chip: string;
   platform: DevicePlatform;
+  arch?: DeviceArch | null;
   screen_width: number;
   screen_height: number;
   hardware_concurrency: number | null;
@@ -32,12 +34,19 @@ export interface DeviceProfilePreset {
 }
 
 const APPLE_GPU_VENDOR = "Google Inc. (Apple)";
+const MACOS_INTEL_GPU_VENDOR = "Google Inc. (Intel)";
+const MACOS_AMD_GPU_VENDOR = "Google Inc. (AMD)";
 const WINDOWS_INTEL_GPU_VENDOR = "Google Inc. (Intel)";
 const WINDOWS_NVIDIA_GPU_VENDOR = "Google Inc. (NVIDIA)";
 const WINDOWS_AMD_GPU_VENDOR = "Google Inc. (AMD)";
 
 function appleRenderer(chip: string): string {
   return `ANGLE (Apple, ANGLE Metal Renderer: Apple ${chip}, Unspecified Version)`;
+}
+
+function intelMacRenderer(vendor: "Intel" | "AMD", model: string): string {
+  const vendorPrefix = vendor === "Intel" ? "Intel Inc." : "ATI Technologies Inc.";
+  return `ANGLE (${vendorPrefix}, ANGLE Metal Renderer: ${model}, Unspecified Version)`;
 }
 
 // Chrome on Windows puts the GPU's PCI device id in the renderer string; one without it matches no real machine.
@@ -60,12 +69,42 @@ function appleProfile(
     family,
     chip,
     platform: "macos",
+    arch: "arm64",
     screen_width: screenWidth,
     screen_height: screenHeight,
     hardware_concurrency: cpuThreads,
     device_memory: 8,
     gpu_vendor: APPLE_GPU_VENDOR,
     gpu_renderer: appleRenderer(chip),
+    user_agent: null,
+    color_scheme: null,
+  };
+}
+
+function intelMacProfile(
+  id: string,
+  family: DeviceProfileFamily,
+  name: string,
+  chip: string,
+  screenWidth: number,
+  screenHeight: number,
+  cpuThreads: number,
+  gpuVendor: string,
+  gpuRenderer: string,
+): DeviceProfilePreset {
+  return {
+    id,
+    name,
+    family,
+    chip,
+    platform: "macos",
+    arch: "x86_64",
+    screen_width: screenWidth,
+    screen_height: screenHeight,
+    hardware_concurrency: cpuThreads,
+    device_memory: 8,
+    gpu_vendor: gpuVendor,
+    gpu_renderer: gpuRenderer,
     user_agent: null,
     color_scheme: null,
   };
@@ -296,6 +335,96 @@ export const DEVICE_PROFILES: DeviceProfilePreset[] = [
   appleProfile("mac_studio_m3_ultra_2025", "Mac Studio", "Mac Studio M3 Ultra (2025)", "M3 Ultra", 5120, 2880, 28),
 
   appleProfile("mac_pro_m2_ultra_2023", "Mac Pro", "Mac Pro M2 Ultra (2023)", "M2 Ultra", 5120, 2880, 24),
+
+  intelMacProfile(
+    "mba_13_intel_2020",
+    "MacBook Air",
+    'MacBook Air 13" (Intel 2020)',
+    "Intel Core i5",
+    1440,
+    900,
+    8,
+    MACOS_INTEL_GPU_VENDOR,
+    intelMacRenderer("Intel", "Intel(R) Iris(TM) Plus Graphics"),
+  ),
+  intelMacProfile(
+    "mbp_13_intel_2020",
+    "MacBook Pro",
+    'MacBook Pro 13" (Intel 2020)',
+    "Intel Core i5",
+    1440,
+    900,
+    8,
+    MACOS_INTEL_GPU_VENDOR,
+    intelMacRenderer("Intel", "Intel(R) Iris(TM) Plus Graphics"),
+  ),
+  intelMacProfile(
+    "mbp_16_intel_2019",
+    "MacBook Pro",
+    'MacBook Pro 16" (Intel 2019)',
+    "Intel Core i7",
+    1792,
+    1120,
+    12,
+    MACOS_AMD_GPU_VENDOR,
+    intelMacRenderer("AMD", "AMD Radeon Pro 5300M"),
+  ),
+  intelMacProfile(
+    "mbp_16_intel_i9_2019",
+    "MacBook Pro",
+    'MacBook Pro 16" (Intel i9 2019)',
+    "Intel Core i9",
+    1792,
+    1120,
+    16,
+    MACOS_AMD_GPU_VENDOR,
+    intelMacRenderer("AMD", "AMD Radeon Pro 5500M"),
+  ),
+  intelMacProfile(
+    "imac_27_intel_2020",
+    "iMac",
+    'iMac 27" (Intel 2020)',
+    "Intel Core i7",
+    2560,
+    1440,
+    16,
+    MACOS_AMD_GPU_VENDOR,
+    intelMacRenderer("AMD", "AMD Radeon Pro 5500 XT"),
+  ),
+  intelMacProfile(
+    "imac_21_intel_2019",
+    "iMac",
+    'iMac 21.5" (Intel 2019)',
+    "Intel Core i5",
+    2048,
+    1152,
+    6,
+    MACOS_AMD_GPU_VENDOR,
+    intelMacRenderer("AMD", "AMD Radeon Pro 560X"),
+  ),
+  intelMacProfile(
+    "mac_mini_intel_2018",
+    "Mac mini",
+    "Mac mini (Intel 2018)",
+    "Intel Core i7",
+    1920,
+    1080,
+    12,
+    MACOS_INTEL_GPU_VENDOR,
+    intelMacRenderer("Intel", "Intel(R) UHD Graphics 630"),
+  ),
+  intelMacProfile(
+    "mac_pro_intel_2019",
+    "Mac Pro",
+    "Mac Pro (Intel 2019)",
+    "Intel Xeon W",
+    2560,
+    1440,
+    16,
+    MACOS_AMD_GPU_VENDOR,
+    intelMacRenderer("AMD", "AMD Radeon Pro 580X"),
+  ),
+
   iphoneProfile("iphone_se3", "iPhone SE (第 3 代)", 375, 667),
   iphoneProfile("iphone_13", "iPhone 13", 390, 844),
   iphoneProfile("iphone_14", "iPhone 14", 390, 844),
@@ -350,25 +479,36 @@ export function platformFitsHost(platform: string | undefined, host: DevicePlatf
   return platform === host || (host === "macos" && platform === "ios");
 }
 
-/** The presets this computer can run: its own system's, plus the iPhones on a Mac. */
-export function getDeviceProfilesForPlatform(platform: DevicePlatform): DeviceProfilePreset[] {
-  return DEVICE_PROFILES.filter((profile) => platformFitsHost(profile.platform, platform));
+export function isIntelMacHost(hostArch?: HostArch | null): boolean {
+  const value = (hostArch ?? "").trim().toLowerCase();
+  return value === "x86_64" || value === "amd64" || value === "x64";
 }
 
-export function getDeviceProfileFamiliesForPlatform(platform: DevicePlatform): DeviceProfileFamily[] {
+/** Match macOS presets to the host CPU architecture; native/Windows/iPhone presets fit any arch. */
+export function presetFitsHostArch(preset: DeviceProfilePreset, hostArch?: HostArch | null): boolean {
+  if (preset.platform !== "macos" || !preset.arch) return true;
+  return isIntelMacHost(hostArch) ? preset.arch === "x86_64" : preset.arch === "arm64";
+}
+
+/** The presets this computer can run: its own system's, plus the iPhones on a Mac. */
+export function getDeviceProfilesForPlatform(platform: DevicePlatform, hostArch?: HostArch | null): DeviceProfilePreset[] {
+  return DEVICE_PROFILES.filter((profile) => platformFitsHost(profile.platform, platform) && presetFitsHostArch(profile, hostArch));
+}
+
+export function getDeviceProfileFamiliesForPlatform(platform: DevicePlatform, hostArch?: HostArch | null): DeviceProfileFamily[] {
   return DEVICE_PROFILE_FAMILIES.filter((family) => (
-    DEVICE_PROFILES.some((profile) => platformFitsHost(profile.platform, platform) && profile.family === family)
+    DEVICE_PROFILES.some((profile) => platformFitsHost(profile.platform, platform) && presetFitsHostArch(profile, hostArch) && profile.family === family)
   ));
 }
 
 /** Only the presets belonging to one chosen OS (e.g. macOS desktops vs iOS phones). */
-export function getDeviceProfilesForExactPlatform(platform: DevicePlatform): DeviceProfilePreset[] {
-  return DEVICE_PROFILES.filter((profile) => profile.platform === platform);
+export function getDeviceProfilesForExactPlatform(platform: DevicePlatform, hostArch?: HostArch | null): DeviceProfilePreset[] {
+  return DEVICE_PROFILES.filter((profile) => profile.platform === platform && presetFitsHostArch(profile, hostArch));
 }
 
-export function getDeviceProfileFamiliesForExactPlatform(platform: DevicePlatform): DeviceProfileFamily[] {
+export function getDeviceProfileFamiliesForExactPlatform(platform: DevicePlatform, hostArch?: HostArch | null): DeviceProfileFamily[] {
   return DEVICE_PROFILE_FAMILIES.filter((family) => (
-    DEVICE_PROFILES.some((profile) => profile.platform === platform && profile.family === family)
+    DEVICE_PROFILES.some((profile) => profile.platform === platform && presetFitsHostArch(profile, hostArch) && profile.family === family)
   ));
 }
 

@@ -3,7 +3,7 @@ import { Checkbox, FormField, Hint, IconButton, Input, KeyValueList, Section, Se
 import {
   currentResolution,
   fingerprintPreviewRows,
-  GPU_PRESETS,
+  gpuPresetNamesForHost,
   IPHONE_RESOLUTION_PRESETS,
   MAC_PLATFORM_VERSIONS,
   normalizeFormEngine,
@@ -12,12 +12,12 @@ import {
   screenFollowsDisplay,
   WINDOWS_PLATFORM_VERSIONS,
 } from "../model";
-import type { FingerprintOptions, HostOS } from "../types";
+import type { FingerprintOptions, HostArch, HostOS } from "../types";
 import type { Editor } from "../useEditor";
 
 const numberOrNull = (value: string) => (value ? Number(value) : null);
 
-export function FingerprintSection({ editor, hostOS, hostScreen, isEdit }: { editor: Editor; hostOS: HostOS | null; hostScreen: number[] | null; isEdit: boolean }) {
+export function FingerprintSection({ editor, hostOS, hostArch = null, hostScreen, isEdit }: { editor: Editor; hostOS: HostOS | null; hostArch?: HostArch | null; hostScreen: number[] | null; isEdit: boolean }) {
   const { form, set, setOption } = editor;
   const engine = normalizeFormEngine(form.browser_engine);
   const ios = form.platform === "ios";
@@ -25,10 +25,9 @@ export function FingerprintSection({ editor, hostOS, hostScreen, isEdit }: { edi
   const follows = screenFollowsDisplay(form, hostScreen);
   const resolution = currentResolution(form);
   const resolutionPresets = ios ? IPHONE_RESOLUTION_PRESETS : RESOLUTION_PRESETS;
-  const gpuPresetNames = Object.keys(GPU_PRESETS).filter((name) =>
-    form.platform === "windows" ? !name.startsWith("Apple ") : form.platform === "macos" ? name.startsWith("Apple ") : true,
-  );
-  const preview = fingerprintPreviewRows({ form, proxyParts: editor.proxyParts, proxyTest: editor.proxyTest, hostOS, hostScreen, isEdit });
+  const gpuTargetOS: HostOS | null = form.platform === "windows" ? "windows" : form.platform === "macos" ? "macos" : hostOS;
+  const gpuPresetNames = gpuPresetNamesForHost(gpuTargetOS, hostArch);
+  const preview = fingerprintPreviewRows({ form, proxyParts: editor.proxyParts, proxyTest: editor.proxyTest, hostOS, hostArch, hostScreen, isEdit });
 
   return (
     <Section id="form-fingerprint" title="指纹配置" description="设备型号决定屏幕、CPU、GPU 这些看得见的参数；稳定种子只决定同一设备型号里 Canvas、Audio 等细节。改完要保存并重新打开浏览器才生效。">

@@ -13,12 +13,14 @@ import {
   getDeviceProfile,
   getDeviceProfilesForPlatform,
   getDevicePlatformForHost,
+  isIntelMacHost,
   platformFitsHost,
+  presetFitsHostArch,
   randomFingerprintSeed,
   type DevicePlatform,
   type DeviceProfilePreset,
 } from "./deviceProfiles";
-import type { EditorForm, HostOS, ProxyTestResult } from "./types";
+import type { EditorForm, HostArch, HostOS, ProxyTestResult } from "./types";
 
 // ── Choices ─────────────────────────────────────────────────────────────────
 
@@ -70,6 +72,34 @@ export const GPU_PRESETS: Record<string, { vendor: string; renderer: string }> =
       "Apple M5", "Apple M5 Pro", "Apple M5 Max",
     ].map((chip) => [chip, appleGpu(chip)]),
   ),
+  "macOS Intel Iris Plus Graphics": {
+    vendor: "Google Inc. (Intel)",
+    renderer: "ANGLE (Intel Inc., ANGLE Metal Renderer: Intel(R) Iris(TM) Plus Graphics, Unspecified Version)",
+  },
+  "macOS Intel UHD Graphics 630": {
+    vendor: "Google Inc. (Intel)",
+    renderer: "ANGLE (Intel Inc., ANGLE Metal Renderer: Intel(R) UHD Graphics 630, Unspecified Version)",
+  },
+  "macOS AMD Radeon Pro 5300M": {
+    vendor: "Google Inc. (AMD)",
+    renderer: "ANGLE (ATI Technologies Inc., ANGLE Metal Renderer: AMD Radeon Pro 5300M, Unspecified Version)",
+  },
+  "macOS AMD Radeon Pro 5500M": {
+    vendor: "Google Inc. (AMD)",
+    renderer: "ANGLE (ATI Technologies Inc., ANGLE Metal Renderer: AMD Radeon Pro 5500M, Unspecified Version)",
+  },
+  "macOS AMD Radeon Pro 5500 XT": {
+    vendor: "Google Inc. (AMD)",
+    renderer: "ANGLE (ATI Technologies Inc., ANGLE Metal Renderer: AMD Radeon Pro 5500 XT, Unspecified Version)",
+  },
+  "macOS AMD Radeon Pro 560X": {
+    vendor: "Google Inc. (AMD)",
+    renderer: "ANGLE (ATI Technologies Inc., ANGLE Metal Renderer: AMD Radeon Pro 560X, Unspecified Version)",
+  },
+  "macOS AMD Radeon Pro 580X": {
+    vendor: "Google Inc. (AMD)",
+    renderer: "ANGLE (ATI Technologies Inc., ANGLE Metal Renderer: AMD Radeon Pro 580X, Unspecified Version)",
+  },
   "Windows Intel Iris Xe": {
     vendor: "Google Inc. (Intel)",
     renderer: "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics (0x00009A49) Direct3D11 vs_5_0 ps_5_0, D3D11)",
@@ -99,6 +129,17 @@ export const GPU_PRESETS: Record<string, { vendor: string; renderer: string }> =
     renderer: "ANGLE (AMD, AMD Radeon RX 6600 (0x000073FF) Direct3D11 vs_5_0 ps_5_0, D3D11)",
   },
 };
+
+export function gpuPresetNamesForHost(hostOS?: HostOS | null, hostArch?: HostArch | null): string[] {
+  const keys = Object.keys(GPU_PRESETS);
+  if (hostOS === "windows") return keys.filter((name) => name.startsWith("Windows "));
+  if (hostOS === "macos") {
+    return isIntelMacHost(hostArch)
+      ? keys.filter((name) => name.startsWith("macOS "))
+      : keys.filter((name) => name.startsWith("Apple "));
+  }
+  return keys;
+}
 
 export const ACCOUNT_PLATFORM_OPTIONS = ["阿里云", "Amazon", "Google", "PayPal", "Facebook", "TikTok", "Shopify", "Stripe", "Cloudflare", "其他"];
 
@@ -267,7 +308,7 @@ export interface EditorState {
 }
 
 /** Initial state for a new profile, or for editing `profile` on this host. */
-export function initialState(profile: Profile | null, hostOS?: HostOS | null): EditorState {
+export function initialState(profile: Profile | null, hostOS?: HostOS | null, hostArch?: HostArch | null): EditorState {
   if (!profile) {
     return { form: createDefaultForm(hostOS), proxyParts: { ...DEFAULT_PROXY_PARTS }, startupUrlsText: "", launchArgsOpen: false };
   }
@@ -315,9 +356,10 @@ export function initialState(profile: Profile | null, hostOS?: HostOS | null): E
     notes: profile.notes,
     tags: (profile.tags ?? []) as EditorForm["tags"],
   };
-  const coerced = platformFitsHost(deviceProfile.platform, allowedPlatform) ? deviceProfile : getDeviceProfile(getDefaultDeviceProfileId(allowedPlatform));
+  const fitsHost = platformFitsHost(deviceProfile.platform, allowedPlatform) && presetFitsHostArch(deviceProfile, hostArch);
+  const coerced = fitsHost ? deviceProfile : getDeviceProfile(getDefaultDeviceProfileId(allowedPlatform));
   return {
-    form: platformFitsHost(baseForm.platform, allowedPlatform) && platformFitsHost(deviceProfile.platform, allowedPlatform) ? baseForm : applyDeviceProfile(baseForm, coerced),
+    form: platformFitsHost(baseForm.platform, allowedPlatform) && fitsHost ? baseForm : applyDeviceProfile(baseForm, coerced),
     proxyParts: parseProxy(profile.proxy),
     startupUrlsText: (profile.startup_urls ?? []).join("\n"),
     launchArgsOpen: (profile.launch_args ?? []).length > 0,
@@ -325,28 +367,30 @@ export function initialState(profile: Profile | null, hostOS?: HostOS | null): E
 }
 
 /** The device preset in effect: the form's own when it fits this host, else the host default. */
-export function selectedDevice(form: EditorForm, hostOS?: HostOS | null): DeviceProfilePreset {
+export function selectedDevice(form: EditorForm, hostOS?: HostOS | null, hostArch?: HostArch | null): DeviceProfilePreset {
   const allowed = getDevicePlatformForHost(hostOS);
   const raw = getDeviceProfile(form.device_profile);
-  return platformFitsHost(raw.platform, allowed) ? raw : getDeviceProfile(getDefaultDeviceProfileId(allowed));
+  return platformFitsHost(raw.platform, allowed) && presetFitsHostArch(raw, hostArch)
+    ? raw
+    : getDeviceProfile(getDefaultDeviceProfileId(allowed));
 }
 
 /** What is sent on save: the device is forced onto this host's platform, and an empty proxy is null. */
-export function buildPayload(form: EditorForm, hostOS?: HostOS | null): EditorForm {
+export function buildPayload(form: EditorForm, hostOS?: HostOS | null, hostArch?: HostArch | null): EditorForm {
   const allowed = getDevicePlatformForHost(hostOS);
-  const device = selectedDevice(form, hostOS);
+  const device = selectedDevice(form, hostOS, hostArch);
   const safe = platformFitsHost(form.platform, allowed) && form.device_profile === device.id ? form : applyDeviceProfile(form, device);
   return form.proxy ? safe : { ...safe, proxy: null };
 }
 
-export function changeEngine(form: EditorForm, engine: EditableEngine, hostOS?: HostOS | null): EditorForm {
+export function changeEngine(form: EditorForm, engine: EditableEngine, hostOS?: HostOS | null, hostArch?: HostArch | null): EditorForm {
   if (hostOS === "windows" && engine === "system_chrome") {
     return applyDeviceProfile({ ...form, browser_engine: engine }, getDeviceProfile("native_windows"));
   }
   if (hostOS === "windows" && engine === "cloakbrowser" && form.device_profile === "native_windows") {
     return applyDeviceProfile({ ...form, browser_engine: engine }, getDeviceProfile(DEFAULT_WINDOWS_CLOAK_DEVICE_PROFILE_ID));
   }
-  return applyDeviceProfile({ ...form, browser_engine: engine }, selectedDevice(form, hostOS));
+  return applyDeviceProfile({ ...form, browser_engine: engine }, selectedDevice(form, hostOS, hostArch));
 }
 
 export function changeKernelVersion(form: EditorForm, nextVersion: string | null, isEdit = false): EditorForm {
@@ -397,9 +441,9 @@ export function changePlatform(form: EditorForm, platform: DevicePlatform, hostO
   return applyDeviceProfile({ ...form, browser_engine: nextEngine, fingerprint_options: adaptOptionsForPlatform(form, target) }, preset);
 }
 
-export function changeDevice(form: EditorForm, id: string, hostOS?: HostOS | null): EditorForm {
+export function changeDevice(form: EditorForm, id: string, hostOS?: HostOS | null, hostArch?: HostArch | null): EditorForm {
   const allowed = getDevicePlatformForHost(hostOS);
-  const next = getDeviceProfilesForPlatform(allowed).find((preset) => preset.id === id) ?? getDeviceProfile(getDefaultDeviceProfileId(allowed));
+  const next = getDeviceProfilesForPlatform(allowed, hostArch).find((preset) => preset.id === id) ?? getDeviceProfile(getDefaultDeviceProfileId(allowed));
   const nextEngine: EditableEngine = next.platform === "ios"
     ? (form.platform === "ios" && form.browser_engine === "cloakbrowser" ? "cloakbrowser" : "webkit")
     : (form.browser_engine === "system_chrome" ? "system_chrome" : "cloakbrowser");
@@ -407,14 +451,14 @@ export function changeDevice(form: EditorForm, id: string, hostOS?: HostOS | nul
 }
 
 /** A different device of this host's platform, with a new seed ("随机设备型号"). */
-export function randomizeDevice(form: EditorForm, hostOS?: HostOS | null, random: () => number = Math.random): EditorForm {
+export function randomizeDevice(form: EditorForm, hostOS?: HostOS | null, random: () => number = Math.random, hostArch?: HostArch | null): EditorForm {
   const allowed = getDevicePlatformForHost(hostOS);
   // An iPhone stays an iPhone: a new model, never a Mac.
   const kind: DevicePlatform = form.platform === "ios" ? "ios" : allowed;
   const defaultId = getDefaultDeviceProfileId(kind);
   // The Mac and Windows defaults are the "native" entries, kept out of a re-roll; no iPhone is one.
   const skipped = kind === "ios" ? "" : defaultId;
-  const presets = getDeviceProfilesForPlatform(allowed).filter((preset) => preset.platform === kind);
+  const presets = getDeviceProfilesForPlatform(allowed, hostArch).filter((preset) => preset.platform === kind);
   const pool = presets.filter((preset) => preset.id !== skipped && preset.id !== form.device_profile);
   const fallback = presets.filter((preset) => preset.id !== skipped);
   const choices = pool.length > 0 ? pool : fallback;
@@ -483,6 +527,7 @@ export interface SummaryContext {
   proxyParts: ProxyParts;
   proxyTest: ProxyTestResult | null;
   hostOS?: HostOS | null;
+  hostArch?: HostArch | null;
   hostScreen?: number[] | null;
   isEdit: boolean;
 }
@@ -516,9 +561,9 @@ function timezoneLocale({ form, proxyTest }: SummaryContext) {
 
 /** The right-hand 概要, row for row as in the current editor. */
 export function summaryRows(ctx: SummaryContext): [string, string][] {
-  const { form, proxyParts, proxyTest, hostOS, isEdit } = ctx;
+  const { form, proxyParts, proxyTest, hostOS, hostArch, isEdit } = ctx;
   const engine = normalizeFormEngine(form.browser_engine);
-  const device = selectedDevice(form, hostOS);
+  const device = selectedDevice(form, hostOS, hostArch);
   const { cpu, gpu } = cpuGpu(ctx);
   const { timezone, locale } = timezoneLocale(ctx);
   const options = form.fingerprint_options ?? {};
@@ -566,9 +611,9 @@ export function summaryRows(ctx: SummaryContext): [string, string][] {
 
 /** The grid at the top of 指纹配置. */
 export function fingerprintPreviewRows(ctx: SummaryContext): [string, string][] {
-  const { form, hostOS, hostScreen } = ctx;
+  const { form, hostOS, hostArch, hostScreen } = ctx;
   const engine = normalizeFormEngine(form.browser_engine);
-  const device = selectedDevice(form, hostOS);
+  const device = selectedDevice(form, hostOS, hostArch);
   const { cpu, gpu } = cpuGpu(ctx);
   const { timezone, locale } = timezoneLocale(ctx);
   return [

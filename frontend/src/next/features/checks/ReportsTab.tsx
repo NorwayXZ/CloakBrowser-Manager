@@ -13,6 +13,16 @@ function message(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
+function formatReportHost(hostOs: unknown, hostArch: unknown): string {
+  const os = typeof hostOs === "string" ? hostOs : "";
+  const arch = typeof hostArch === "string" ? hostArch.trim().toLowerCase() : "";
+  if (os === "macos") {
+    if (arch === "x86_64" || arch === "amd64" || arch === "x64") return "macOS (Intel x86_64)";
+    if (arch === "arm64" || arch === "aarch64") return "macOS (Apple Silicon arm64)";
+  }
+  return arch ? `${os} (${arch})` : os;
+}
+
 export function StatusBadge({ status }: { status: CheckStatus }) {
   return <Badge tone={STATUS_TONE[status]}>{STATUS_LABEL[status]}</Badge>;
 }
@@ -250,7 +260,7 @@ function ReportDetail({ id, onClose }: { id: string; onClose: () => void }) {
               {String(env.profile_name ?? "")}：{OVERALL_LABEL[data.overall]}
             </h2>
             <p className="text-xs text-fg-3">
-              {formatTime(data.created_at)} · {String(env.host_os ?? "")} · 内核 {String(env.kernel_version ?? "-")} · 出口 {String(env.exit_ip ?? "直连")} {String(env.exit_country ?? "")}
+              {formatTime(data.created_at)} · {formatReportHost(env.host_os, env.host_arch)} · 内核 {String(env.kernel_version ?? "-")} · 出口 {String(env.exit_ip ?? "直连")} {String(env.exit_country ?? "")}
             </p>
           </div>
         </div>
