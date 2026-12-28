@@ -579,3 +579,196 @@ def test_upgrade_bound_profiles_migrates_old_pro_and_unlocks_deletion(
         "/api/kernel/upgrade-profiles",
         json={"from_version": "145.0.7632.109.2", "target_version": "159.0.8154.58.1"},
     ).status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_launch_auto_recovers_retired_pro_kernel_on_sync_and_post_launch_exit_78(
+    app_client: TestClient, wrapper, monkeypatch: pytest.MonkeyPatch,
+):
+    from unittest.mock import AsyncMock
+    from backend import browser_manager as bm_mod
+    from backend import cloak_runtime
+    from backend import database as db
+    from backend.browser_manager import BrowserManager
+    from backend.runtime import RuntimeConfig
+
+    wrapper.license = FREE_KEY
+    exe_158 = _make_platform_kernel_exe(wrapper.cache, "chromium-158.0.8127.36.1-pro")
+    exe_159 = _make_platform_kernel_exe(wrapper.cache, "chromium-159.0.8154.58.1-pro")
+    cloak_runtime._KERNEL_SCAN_CACHE.clear()
+    wrapper.effective = {
+        "version": "159.0.8154.58.1",
+        "cache_dir": str(exe_159.parents[3] if sys.platform == "darwin" else exe_159.parent),
+    }
+
+    p1 = db.create_profile(name="AutoHeal Sync 158", browser_engine="cloakbrowser", kernel_version="158.0.8127.36.1", platform="macos")
+    p2 = db.create_profile(name="AutoHeal Next 158", browser_engine="cloakbrowser", kernel_version="158.0.8127.36.1", platform="macos")
+    p3 = db.create_profile(name="AutoHeal PostLaunch 158", browser_engine="cloakbrowser", kernel_version="158.0.8127.36.1", platform="macos")
+
+    launched_calls: list[dict] = []
+
+    def fake_manual_launch(**kwargs):
+        launched_calls.append(kwargs)
+        proc = MagicMock()
+        is_dead_158 = kwargs.get("binary_path") == exe_158
+        proc.poll.return_value = 78 if is_dead_158 else None
+        proc.returncode = 78 if is_dead_158 else None
+        proc._cloak_binary_path = kwargs.get("binary_path") or exe_159
+        return proc
+
+    monkeypatch.setattr(bm_mod, "_launch_cloakbrowser_manual_process", fake_manual_launch)
+    monkeypatch.setattr(bm_mod, "get_effective_chromium_version", lambda: "159.0.8154.58.1")
+    monkeypatch.setattr(bm_mod, "license_host_reachable", lambda **_kw: True)
+    monkeypatch.setattr(bm_mod, "MAC_STARTUP_POLL_SECONDS", 0)
+    monkeypatch.setattr(bm_mod, "MAC_STARTUP_SETTLE_SECONDS", 0)
+    monkeypatch.setattr(bm_mod, "profile_files_open", lambda *_a: True)
+    monkeypatch.setattr(bm_mod, "fetch_proxy_geo", AsyncMock(return_value={"ip": "198.51.100.1"}))
+
+    mgr = BrowserManager(RuntimeConfig("macos", "native", "native-window", db.DATA_DIR))
+    monkeypatch.setattr(mgr, "_watch_process", AsyncMock())
+    monkeypatch.setattr(mgr, "_watch_macos_windows", AsyncMock())
+    monkeypatch.setattr(mgr, "_watch_language_choice", AsyncMock())
+
+    # 1. p1 starts on 158 -> exits 78 during startup -> auto-upgrades to 159 & relaunches seamlessly!
+    running_p1 = await mgr.launch(p1, launch_mode="manual")
+    assert running_p1.kernel_version == "159.0.8154.58.1"
+    assert running_p1.recovered_from_retired_kernel is True
+    assert db.get_profile(p1["id"])["kernel_version"] == "159.0.8154.58.1"
+    assert "158.0.8127.36.1" in mgr._retired_pro_kernels
+    assert len(launched_calls) == 2
+    assert launched_calls[0]["binary_path"] == exe_158
+    assert launched_calls[1]["binary_path"] == exe_159
+
+    # 2. p2 is also pinned to 158, and because 158 is now known retired, it skips 158 on attempt 1!
+    launched_calls.clear()
+    running_p2 = await mgr.launch(p2, launch_mode="manual")
+    assert len(launched_calls) == 1
+    assert launched_calls[0].get("binary_path") in (None, exe_159)
+    assert running_p2.kernel_version == "159.0.8154.58.1"
+    assert db.get_profile(p2["id"])["kernel_version"] == "159.0.8154.58.1"
+
+    # 3. Post-launch delayed exit 78 (e.g. 0.8s after launch inside _watch_process) also auto-heals!
+    mgr.clear_retired_pro_kernels()
+    launched_calls.clear()
+    delayed_proc = MagicMock()
+    delayed_proc.poll.return_value = 78
+    delayed_proc.returncode = 78
+    delayed_proc._cloak_binary_path = exe_158
+    running_p3 = bm_mod.RunningProfile(
+        profile_id=p3["id"],
+        context=None,
+        cdp_port=None,
+        browser_process=delayed_proc,
+        browser_engine="cloakbrowser",
+        launch_mode="manual",
+        kernel_version="158.0.8127.36.1",
+        user_data_dir=Path(p3["user_data_dir"]),
+        uses_pro_seat=True,
+    )
+    mgr.running[p3["id"]] = running_p3
+    recovered = await mgr._recover_post_launch_exit_78(p3["id"], running_p3)
+    assert recovered is True
+    assert p3["id"] in mgr.running
+    assert mgr.running[p3["id"]].kernel_version == "159.0.8154.58.1"
+    assert mgr.running[p3["id"]].recovered_from_retired_kernel is True
+    assert db.get_profile(p3["id"])["kernel_version"] == "159.0.8154.58.1"
+
+
+def test_resolve_newer_pro_kernel_downloads_update_and_skips_oss(
+    app_client: TestClient, wrapper, monkeypatch: pytest.MonkeyPatch,
+):
+    from backend import cloak_runtime
+    from backend import kernel as kernel_mod
+
+    wrapper.license = FREE_KEY
+    exe_159 = _make_platform_kernel_exe(wrapper.cache, "chromium-159.0.8154.58.1-pro")
+    _make_platform_kernel_exe(wrapper.cache, "chromium-145.0.7632.109.2")
+    cloak_runtime._KERNEL_SCAN_CACHE.clear()
+    wrapper.effective = {
+        "version": "159.0.8154.58.1",
+        "cache_dir": str(exe_159.parents[3] if sys.platform == "darwin" else exe_159.parent),
+    }
+
+    # Never upgrades 145 open-source kernels.
+    assert kernel_mod.resolve_newer_pro_kernel("145.0.7632.109.2", allow_download=True) is None
+
+    # When server has 160 and auto_update is enabled, triggers update and returns 160.
+    update_called = {"n": 0}
+    monkeypatch.setattr(
+        kernel_mod,
+        "check_latest",
+        lambda _s: {"current_version": "159.0.8154.58.1", "latest_version": "160.0.8200.1.1", "update_available": True, "pinned": False},
+    )
+
+    def fake_update(_s):
+        update_called["n"] += 1
+        exe_160 = _make_platform_kernel_exe(wrapper.cache, "chromium-160.0.8200.1.1-pro")
+        cloak_runtime._KERNEL_SCAN_CACHE.clear()
+        wrapper.effective = {
+            "version": "160.0.8200.1.1",
+            "cache_dir": str(exe_160.parents[3] if sys.platform == "darwin" else exe_160.parent),
+        }
+        return {"updated": True}
+
+    monkeypatch.setattr(kernel_mod, "update", fake_update)
+    assert kernel_mod.resolve_newer_pro_kernel("159.0.8154.58.1", allow_download=True) == "160.0.8200.1.1"
+    assert update_called["n"] == 1
+
+
+@pytest.mark.asyncio
+async def test_launch_does_not_loop_or_recover_when_license_host_unreachable(
+    app_client: TestClient, wrapper, monkeypatch: pytest.MonkeyPatch,
+):
+    from unittest.mock import AsyncMock
+    from backend import browser_manager as bm_mod
+    from backend import cloak_runtime
+    from backend import database as db
+    from backend.browser_manager import BrowserManager
+    from backend.runtime import RuntimeConfig
+
+    wrapper.license = FREE_KEY
+    exe_158 = _make_platform_kernel_exe(wrapper.cache, "chromium-158.0.8127.36.1-pro")
+    exe_159 = _make_platform_kernel_exe(wrapper.cache, "chromium-159.0.8154.58.1-pro")
+    cloak_runtime._KERNEL_SCAN_CACHE.clear()
+    wrapper.effective = {
+        "version": "159.0.8154.58.1",
+        "cache_dir": str(exe_159.parents[3] if sys.platform == "darwin" else exe_159.parent),
+    }
+
+    p_offline = db.create_profile(name="Offline 158", browser_engine="cloakbrowser", kernel_version="158.0.8127.36.1", platform="macos")
+    p_both_dead = db.create_profile(name="BothDead 158", browser_engine="cloakbrowser", kernel_version="158.0.8127.36.1", platform="macos")
+
+    calls: list[dict] = []
+
+    def always_exit_78(**kwargs):
+        calls.append(kwargs)
+        proc = MagicMock()
+        proc.poll.return_value = 78
+        proc.returncode = 78
+        proc._cloak_binary_path = kwargs.get("binary_path") or exe_159
+        return proc
+
+    monkeypatch.setattr(bm_mod, "_launch_cloakbrowser_manual_process", always_exit_78)
+    monkeypatch.setattr(bm_mod, "get_effective_chromium_version", lambda: "159.0.8154.58.1")
+    monkeypatch.setattr(bm_mod, "MAC_STARTUP_POLL_SECONDS", 0)
+    monkeypatch.setattr(bm_mod, "MAC_STARTUP_SETTLE_SECONDS", 0)
+    monkeypatch.setattr(bm_mod, "profile_files_open", lambda *_a: True)
+    monkeypatch.setattr(bm_mod, "fetch_proxy_geo", AsyncMock(return_value={"ip": "198.51.100.1"}))
+
+    mgr = BrowserManager(RuntimeConfig("macos", "native", "native-window", db.DATA_DIR))
+
+    # 1. When license host is genuinely unreachable, do NOT touch kernel_version or relaunch.
+    monkeypatch.setattr(bm_mod, "license_host_reachable", lambda **_kw: False)
+    with pytest.raises(bm_mod.BrowserLaunchError, match="授权服务器"):
+        await mgr.launch(p_offline, launch_mode="manual")
+    assert len(calls) == 1
+    assert db.get_profile(p_offline["id"])["kernel_version"] == "158.0.8127.36.1"
+
+    # 2. When license host IS reachable but even the upgraded 159 exits 78, stop after 1 recovery (never loop).
+    calls.clear()
+    monkeypatch.setattr(bm_mod, "license_host_reachable", lambda **_kw: True)
+    with pytest.raises(bm_mod.BrowserLaunchError, match="授权服务器"):
+        await mgr.launch(p_both_dead, launch_mode="manual")
+    assert len(calls) == 2
+    assert calls[0]["binary_path"] == exe_158
+    assert calls[1]["binary_path"] == exe_159

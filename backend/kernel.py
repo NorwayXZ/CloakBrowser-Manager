@@ -603,3 +603,78 @@ def upgrade_bound_profiles(
         "skipped_running_count": skipped_running_count,
         "message": message,
     }
+
+
+def resolve_newer_pro_kernel(
+    current_version: str | None,
+    *,
+    allow_download: bool = True,
+) -> str | None:
+    """Return a strictly newer installed Pro kernel version, downloading one if needed.
+
+    Used by automatic recovery when a pinned old Pro binary exits with code 78
+    while cloakbrowser.dev is reachable. Never upgrades non-Pro / open-source
+    kernels (major < 150) and respects ``auto_update`` / ``pinned_version`` when
+    deciding whether to download a brand-new build from the server.
+    """
+    cur_core = _version_core((current_version or "").strip())
+    cur_tuple = _parse_version_tuple(cur_core)
+    if not cur_core or cur_tuple is None or cur_tuple[0] < 150:
+        return None
+
+    from cloakbrowser.config import get_cache_dir
+
+    license_state = resolve_license()
+    if not license_state.entitled_pro:
+        return None
+    cache_dir = get_cache_dir()
+    binary = effective_binary(license_state)
+    installed = list_installed(cache_dir, binary.get("cache_dir"))
+    pro_kernels = [item for item in installed if item.pro]
+
+    def _pick_newer(items: list[InstalledKernel]) -> str | None:
+        active_ver = _version_core(binary.get("version"))
+        for candidate in items:
+            if candidate.version == active_ver:
+                cand_tuple = _parse_version_tuple(candidate.version)
+                if cand_tuple is not None and cand_tuple > cur_tuple:
+                    return candidate.version
+        for candidate in items:
+            cand_tuple = _parse_version_tuple(candidate.version)
+            if cand_tuple is not None and cand_tuple > cur_tuple:
+                return candidate.version
+        return None
+
+    local_match = _pick_newer(pro_kernels)
+    if local_match:
+        return local_match
+
+    if not allow_download:
+        return None
+
+    try:
+        from . import database as db
+
+        settings = read_settings(db.get_setting)
+    except Exception:
+        return None
+    if not settings.auto_update or settings.pinned_version:
+        return None
+
+    try:
+        latest_info = check_latest(settings)
+        latest_core = _version_core(latest_info.get("latest_version"))
+        latest_tuple = _parse_version_tuple(latest_core)
+        if not latest_core or latest_tuple is None or latest_tuple <= cur_tuple:
+            return None
+        update(settings)
+        refreshed_binary = effective_binary(license_state)
+        refreshed_installed = list_installed(cache_dir, refreshed_binary.get("cache_dir"))
+        refreshed_pro = [item for item in refreshed_installed if item.pro]
+        for candidate in refreshed_pro:
+            cand_tuple = _parse_version_tuple(candidate.version)
+            if cand_tuple is not None and cand_tuple > cur_tuple:
+                return candidate.version
+    except Exception:
+        return None
+    return None

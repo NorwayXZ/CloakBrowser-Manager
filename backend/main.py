@@ -3700,6 +3700,7 @@ async def save_kernel_license_key(body: KernelLicenseKeyRequest):
         await asyncio.to_thread(kernel.save_license_key, body.license_key)
     except kernel.KernelError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    browser_mgr.clear_retired_pro_kernels()
     browser_mgr._note_cloak_seat_event()
     return await asyncio.to_thread(_kernel_overview_response)
 
@@ -3710,6 +3711,7 @@ async def remove_kernel_license_key():
         await asyncio.to_thread(kernel.remove_license_key)
     except kernel.KernelError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    browser_mgr.clear_retired_pro_kernels()
     browser_mgr._note_cloak_seat_event()
     return await asyncio.to_thread(_kernel_overview_response)
 

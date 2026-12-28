@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from typing import Any
@@ -145,6 +145,13 @@ LICENSE_EXIT_REASONS = {
 class BrowserLaunchError(RuntimeError):
     """Browser process exited during its startup handshake."""
 
+    def __init__(self, message: str, *, exit_code: int | None = None) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+RETIRED_KERNEL_RECOVERY_WINDOW_SECONDS = 25.0
+
 
 _LICENSE_HOST_CACHE: tuple[float, bool] | None = None
 LICENSE_REACHABLE_TTL_SECONDS = 300.0
@@ -225,7 +232,7 @@ def _raise_if_exited(
         reason = _browser_exit_reason(returncode, kernel_version=kernel_version)
         if returncode == 0:
             reason = "启动失败：浏览器在启动阶段已关闭"
-        raise BrowserLaunchError(reason)
+        raise BrowserLaunchError(reason, exit_code=returncode)
 
 
 def _kernel_major(version: str | None) -> int | None:
@@ -1666,7 +1673,8 @@ async def _connect_over_cdp_when_ready(
             # the user's words instead of a bare code that the caller would retry.
             if process.returncode in LICENSE_EXIT_REASONS:
                 raise BrowserLaunchError(
-                    _browser_exit_reason(process.returncode, kernel_version=kernel_version)
+                    _browser_exit_reason(process.returncode, kernel_version=kernel_version),
+                    exit_code=process.returncode,
                 )
             raise RuntimeError(
                 f"System Chrome exited before CDP became ready (code {process.returncode})"
@@ -2924,6 +2932,8 @@ class RunningProfile:
     user_data_dir: Path | None = None
     uses_pro_seat: bool = True
     seen_profile_open: bool = True
+    started_mono: float = field(default_factory=time.monotonic)
+    recovered_from_retired_kernel: bool = False
 
 
 class BrowserManager:
@@ -2939,6 +2949,16 @@ class BrowserManager:
         self.last_cloak_close_mono: float = 0.0
         self.last_seat_denial_mono: float = 0.0
         self.seat_change_seq: int = 0
+        self._retired_pro_kernels: set[str] = set()
+
+    def clear_retired_pro_kernels(self) -> None:
+        """Forget previously observed retired Pro kernels (e.g. after a license change)."""
+        self._retired_pro_kernels.clear()
+
+    def _find_newer_pro_kernel(self, current_version: str | None) -> str | None:
+        from . import kernel as kernel_mod
+
+        return kernel_mod.resolve_newer_pro_kernel(current_version, allow_download=True)
 
     def _note_cloak_seat_event(self, *, closed: bool = False, denied: bool = False) -> None:
         now_mono = time.monotonic()
@@ -3073,14 +3093,33 @@ class BrowserManager:
         bound = (profile.get("kernel_version") or "").strip() or read_profile_last_version(
             profile.get("user_data_dir")
         )
-        if bound:
-            exe, resolved = resolve_cached_kernel_binary(bound)
-            if exe is not None and resolved:
-                return exe, resolved, resolved
         try:
             active = get_effective_chromium_version()
         except (ImportError, AttributeError):
             active = ""
+        if bound:
+            bound_core = _version_core(bound)
+            bound_tuple = _version_tuple(bound_core)
+            active_core = _version_core(active)
+            active_tuple = _version_tuple(active_core)
+            if (
+                bound_core
+                and bound_core in self._retired_pro_kernels
+                and bound_tuple is not None
+                and bound_tuple[0] >= 150
+                and active_tuple is not None
+                and active_tuple > bound_tuple
+            ):
+                logger.info(
+                    "Profile %s was pinned to retired Pro kernel %s; switching automatically to %s",
+                    profile.get("id"),
+                    bound_core,
+                    active_core,
+                )
+                return None, None, active
+            exe, resolved = resolve_cached_kernel_binary(bound)
+            if exe is not None and resolved:
+                return exe, resolved, resolved
         return None, None, active
 
     def preflight(self, profile: dict[str, Any], launch_mode: str = "manual") -> dict[str, Any]:
@@ -3427,6 +3466,7 @@ class BrowserManager:
         headless: bool | None = None,
         is_relaunch: bool = False,
         _skip_preflight: bool = False,
+        _allow_kernel_recovery: bool = True,
     ) -> RunningProfile:
         """Launch a browser instance using the configured host runtime.
 
@@ -3455,6 +3495,7 @@ class BrowserManager:
         proxy_bridge: HttpProxyBridge | None = None
         proxy_switch: Socks5ProxySwitch | None = None
         xray_process: XrayProcess | None = None
+        attempted_pro_kernel: str | None = None
         try:
             profile = self.follow_real_screen(profile)
             if ios_persona.is_ios(profile):
@@ -3611,6 +3652,8 @@ class BrowserManager:
                 and profile_binary_path is not None
                 and "-pro" not in os.fspath(profile_binary_path)
             )
+            if browser_engine == "cloakbrowser" and not is_non_pro_launch:
+                attempted_pro_kernel = _version_core(profile_kernel_version or effective_kernel_ver or None)
 
             browser_proxy = upstream_proxy
             if upstream_proxy and not _has_chrome_arg(user_launch_args, "--proxy-server"):
@@ -4144,8 +4187,14 @@ class BrowserManager:
                     or _version_core(effective_kernel_ver)
                 )
                 stored_kv = (profile.get("kernel_version") or "").strip()
+                stored_core = _version_core(stored_kv)
+                should_persist_kv = (
+                    not stored_kv
+                    or not _allow_kernel_recovery
+                    or (stored_core is not None and stored_core in self._retired_pro_kernels)
+                )
                 if launched_kernel_ver and re.match(r"^\d+(?:\.\d+){1,4}$", launched_kernel_ver) and stored_kv != launched_kernel_ver:
-                    if not stored_kv:
+                    if should_persist_kv:
                         try:
                             from . import database as db
 
@@ -4175,6 +4224,7 @@ class BrowserManager:
                 user_data_dir=user_data_dir,
                 uses_pro_seat=uses_pro_seat,
                 seen_profile_open=bool(manual_confirmed_open),
+                recovered_from_retired_kernel=not _allow_kernel_recovery,
             )
             if context is not None:
                 context.on(
@@ -4271,8 +4321,43 @@ class BrowserManager:
                 if not other_cloak:
                     raise BrowserLaunchError(
                         "启动失败：授权并发已满 —— 本地浏览器窗口已全部关闭，但云端免费名额（1/1）仍在冷却释放中"
-                        "（上次异常中断后云端最长约 4 分钟自动归还），请看顶部名额指示灯变绿后即可打开"
+                        "（上次异常中断后云端最长约 4 分钟自动归还），请看顶部名额指示灯变绿后即可打开",
+                        exit_code=76,
                     ) from exc
+            if (
+                _allow_kernel_recovery
+                and isinstance(exc, BrowserLaunchError)
+                and exc.exit_code == 78
+                and attempted_pro_kernel
+                and (_version_tuple(attempted_pro_kernel) or (0,))[0] >= 150
+            ):
+                reachable = await asyncio.to_thread(license_host_reachable, timeout=2.0)
+                if reachable:
+                    newer_ver = await asyncio.to_thread(self._find_newer_pro_kernel, attempted_pro_kernel)
+                    if newer_ver:
+                        self._retired_pro_kernels.add(attempted_pro_kernel)
+                        logger.warning(
+                            "Pro kernel %s exited with code 78 while cloakbrowser.dev is reachable; "
+                            "auto-upgrading profile %s to %s and relaunching",
+                            attempted_pro_kernel,
+                            profile_id,
+                            newer_ver,
+                        )
+                        try:
+                            from . import database as db
+
+                            db.set_profile_kernel_version(profile_id, newer_ver)
+                        except Exception as persist_exc:
+                            logger.debug("Could not persist upgraded kernel_version for %s: %s", profile_id, persist_exc)
+                        upgraded_profile = {**profile, "kernel_version": newer_ver}
+                        return await self.launch(
+                            upgraded_profile,
+                            launch_mode=requested_launch_mode,
+                            headless=headless,
+                            is_relaunch=True,
+                            _skip_preflight=_skip_preflight,
+                            _allow_kernel_recovery=False,
+                        )
             raise
 
     async def _close_context(self, context: Any, profile_id: str) -> None:
@@ -4332,10 +4417,84 @@ class BrowserManager:
             returncode = raw_rc if isinstance(raw_rc, int) else None
         running_entry = self.running.get(profile_id)
         running_kv = running_entry.kernel_version if isinstance(running_entry, RunningProfile) else None
+        if (
+            returncode == 78
+            and isinstance(running_entry, RunningProfile)
+            and running_entry.browser_process is process
+            and running_entry.browser_engine == "cloakbrowser"
+            and running_entry.uses_pro_seat
+            and not running_entry.recovered_from_retired_kernel
+            and (time.monotonic() - running_entry.started_mono) <= RETIRED_KERNEL_RECOVERY_WINDOW_SECONDS
+            and running_kv
+            and (_version_tuple(running_kv) or (0,))[0] >= 150
+        ):
+            recovered = await self._recover_post_launch_exit_78(profile_id, running_entry)
+            if recovered:
+                return
         await self._on_browser_closed(
             profile_id,
             exit_reason=_browser_exit_reason(returncode, kernel_version=running_kv),
         )
+
+    async def _recover_post_launch_exit_78(
+        self,
+        profile_id: str,
+        running_entry: RunningProfile,
+    ) -> bool:
+        """Auto-upgrade and relaunch when an old Pro binary exits 78 right after opening."""
+        bound_core = _version_core(running_entry.kernel_version)
+        if not bound_core:
+            return False
+        reachable = await asyncio.to_thread(license_host_reachable, timeout=2.0)
+        if not reachable:
+            return False
+        newer_ver = await asyncio.to_thread(self._find_newer_pro_kernel, bound_core)
+        if not newer_ver:
+            return False
+        self._retired_pro_kernels.add(bound_core)
+        logger.warning(
+            "Pro kernel %s exited with code 78 %.1fs after launch while cloakbrowser.dev is reachable; "
+            "auto-upgrading profile %s to %s and relaunching",
+            bound_core,
+            max(0.0, time.monotonic() - running_entry.started_mono),
+            profile_id,
+            newer_ver,
+        )
+        async with self._lock:
+            current = self.running.get(profile_id)
+            if current is not running_entry:
+                return False
+            self.running.pop(profile_id, None)
+        await self._dispose_running(running_entry, close_context=True)
+        try:
+            from . import database as db
+
+            db.set_profile_kernel_version(profile_id, newer_ver)
+            fresh_profile = db.get_profile(profile_id)
+        except Exception as exc:
+            logger.debug("Could not reload profile %s for retired-kernel recovery: %s", profile_id, exc)
+            fresh_profile = None
+        if not fresh_profile:
+            return False
+        fresh_profile["kernel_version"] = newer_ver
+        try:
+            await self.launch(
+                fresh_profile,
+                launch_mode=running_entry.launch_mode,
+                headless=running_entry.headless,
+                is_relaunch=True,
+                _allow_kernel_recovery=False,
+            )
+            return True
+        except Exception as exc:
+            logger.warning("Auto-recovery relaunch for profile %s on %s failed: %s", profile_id, newer_ver, exc)
+            try:
+                from . import database as db
+
+                db.mark_profile_exit(profile_id, str(exc))
+            except Exception:
+                pass
+            return True
 
     async def _license_route_args(
         self,
