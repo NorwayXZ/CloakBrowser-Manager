@@ -196,22 +196,18 @@ def _parse_vless(value: str) -> dict[str, Any]:
     query = parse_qs(parsed.query, keep_blank_values=True)
     network = _first(query, "type", "network", default="tcp")
     security = _first(query, "security", default="none")
-    user: dict[str, Any] = {
+    settings: dict[str, Any] = {
+        "address": host,
+        "port": port,
         "id": unquote(parsed.username),
         "encryption": _first(query, "encryption", default="none"),
     }
     flow = _first(query, "flow")
     if flow:
-        user["flow"] = flow
+        settings["flow"] = flow
     outbound: dict[str, Any] = {
         "protocol": "vless",
-        "settings": {
-            "vnext": [{
-                "address": host,
-                "port": port,
-                "users": [user],
-            }],
-        },
+        "settings": settings,
         "streamSettings": _stream_settings(
             host=host,
             query=query,
@@ -233,11 +229,9 @@ def _parse_trojan(value: str) -> dict[str, Any]:
     outbound: dict[str, Any] = {
         "protocol": "trojan",
         "settings": {
-            "servers": [{
-                "address": host,
-                "port": port,
-                "password": unquote(parsed.username),
-            }],
+            "address": host,
+            "port": port,
+            "password": unquote(parsed.username),
         },
         "streamSettings": _stream_settings(
             host=host,
@@ -273,19 +267,13 @@ def _parse_vmess(value: str) -> dict[str, Any]:
         security = "tls"
     if security == "":
         security = "none"
-    user: dict[str, Any] = {
-        "id": user_id,
-        "alterId": int(data.get("aid") or 0),
-        "security": str(data.get("scy") or "auto"),
-    }
     outbound: dict[str, Any] = {
         "protocol": "vmess",
         "settings": {
-            "vnext": [{
-                "address": host,
-                "port": port,
-                "users": [user],
-            }],
+            "address": host,
+            "port": port,
+            "id": user_id,
+            "security": str(data.get("scy") or "auto"),
         },
         "streamSettings": _stream_settings(
             host=host,
@@ -335,12 +323,10 @@ def _parse_shadowsocks(value: str) -> dict[str, Any]:
     outbound = {
         "protocol": "shadowsocks",
         "settings": {
-            "servers": [{
-                "address": host,
-                "port": port,
-                "method": method,
-                "password": password,
-            }],
+            "address": host,
+            "port": port,
+            "method": method,
+            "password": password,
         },
     }
     return {
@@ -376,7 +362,7 @@ def validate_relay_link(link: str) -> dict[str, Any]:
     if tls.get("allowInsecure"):
         raise XrayProxyError("当前 Xray 不再支持跳过 TLS 校验；请使用有效证书或 REALITY 中转入口")
     tls.pop("allowInsecure", None)
-    if outbound["protocol"] == "shadowsocks" and outbound["settings"]["servers"][0].get("method") in {"none", "plain", ""}:
+    if outbound["protocol"] == "shadowsocks" and outbound["settings"].get("method") in {"none", "plain", ""}:
         raise XrayProxyError("中转服务器不能使用明文 Shadowsocks 加密方式")
     if outbound["protocol"] != "shadowsocks" and security not in {"tls", "reality"}:
         raise XrayProxyError("中转入口需要加密：请使用 VLESS TLS/REALITY、Trojan、VMess TLS 或 Shadowsocks 链接")
@@ -390,10 +376,11 @@ def socks5_outbound(link: str) -> dict[str, Any]:
     host, port = _host_port(parsed.hostname, parsed.port, label="SOCKS5")
     if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
         raise XrayProxyError("SOCKS5 地址不支持路径、查询参数或片段；会话参数请保留在用户名中")
-    server: dict[str, Any] = {"address": host, "port": port}
+    settings: dict[str, Any] = {"address": host, "port": port}
     if parsed.username is not None or parsed.password is not None:
-        server["users"] = [{"user": unquote(parsed.username or ""), "pass": unquote(parsed.password or "")}]
-    return {"protocol": "socks", "settings": {"servers": [server]}}
+        settings["user"] = unquote(parsed.username or "")
+        settings["pass"] = unquote(parsed.password or "")
+    return {"protocol": "socks", "settings": settings}
 
 
 def build_xray_config(link: str, local_port: int, *, relay_link: str | None = None) -> dict[str, Any]:

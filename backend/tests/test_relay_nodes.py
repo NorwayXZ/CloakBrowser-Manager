@@ -14,8 +14,8 @@ def test_chain_keeps_final_socks_credentials_and_routes_only_through_relay():
     config = build_xray_config(SOCKS, 18080, relay_link=RELAY)
     final, relay = config["outbounds"]
     assert final["protocol"] == "socks"
-    assert final["settings"]["servers"][0] == {
-        "address": "exit.example", "port": 1080, "users": [{"user": "alice", "pass": "p@ss:word"}],
+    assert final["settings"] == {
+        "address": "exit.example", "port": 1080, "user": "alice", "pass": "p@ss:word",
     }
     assert final["streamSettings"]["sockopt"]["dialerProxy"] == relay["tag"]
     assert relay["protocol"] == "trojan"

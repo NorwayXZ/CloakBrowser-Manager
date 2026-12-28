@@ -42,7 +42,9 @@ def test_parse_vless_reality():
 
     assert parsed["protocol"] == "vless"
     outbound = parsed["outbound"]
-    assert outbound["settings"]["vnext"][0]["port"] == 443
+    assert outbound["settings"]["port"] == 443
+    assert outbound["settings"]["address"] == "example.com"
+    assert outbound["settings"]["id"] == "11111111-1111-1111-1111-111111111111"
     assert outbound["streamSettings"]["security"] == "reality"
     assert outbound["streamSettings"]["realitySettings"]["publicKey"] == "public-key"
     assert outbound["streamSettings"]["realitySettings"]["shortId"] == "short"
@@ -55,7 +57,7 @@ def test_parse_trojan_websocket():
     )
 
     outbound = parsed["outbound"]
-    assert outbound["settings"]["servers"][0]["password"] == "secret"
+    assert outbound["settings"]["password"] == "secret"
     assert outbound["streamSettings"]["wsSettings"]["path"] == "/edge"
     assert outbound["streamSettings"]["wsSettings"]["headers"]["Host"] == "cdn.example.com"
 
@@ -65,8 +67,7 @@ def test_parse_shadowsocks_full_base64():
         "ss://" + _b64("chacha20-ietf-poly1305:secret@example.com:8388") + "#demo"
     )
 
-    server = parsed["outbound"]["settings"]["servers"][0]
-    assert server == {
+    assert parsed["outbound"]["settings"] == {
         "address": "example.com",
         "port": 8388,
         "method": "chacha20-ietf-poly1305",
@@ -78,7 +79,7 @@ def test_parse_shadowsocks_split_base64():
     parsed = parse_xray_link(
         "ss://" + _b64("chacha20-ietf-poly1305:secret") + "@example.com:8388"
     )
-    assert parsed["outbound"]["settings"]["servers"][0]["port"] == 8388
+    assert parsed["outbound"]["settings"]["port"] == 8388
 
 
 def test_parse_vmess_json():
