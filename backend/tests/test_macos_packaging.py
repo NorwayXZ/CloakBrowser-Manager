@@ -208,9 +208,8 @@ def test_panel_window_navigation_action_guards_missing_should_perform_download(m
 def test_ci_workflow_runs_backend_tests_and_smoke_on_intel_and_arm_macos():
     ci = yaml.safe_load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
     os_matrix = ci["jobs"]["backend"]["strategy"]["matrix"]["os"]
-    assert "macos-15" in os_matrix
+    assert "macos-latest" in os_matrix
     assert "macos-15-intel" in os_matrix
-    assert "macos-latest" not in os_matrix
 
     steps = ci["jobs"]["backend"]["steps"]
     smoke_step = next(s for s in steps if s.get("name") == "Native runtime smoke")
@@ -225,7 +224,7 @@ def test_release_workflow_verifies_intel_and_arm_macos_bundle_and_caches_pip():
     rel = yaml.safe_load((WORKFLOWS / "release.yml").read_text(encoding="utf-8"))
     macos_job = rel["jobs"]["macos"]
     pairs = {(entry["runner"], entry["arch"]) for entry in macos_job["strategy"]["matrix"]["include"]}
-    assert ("macos-15", "arm64") in pairs
+    assert ("macos-latest", "arm64") in pairs
     assert ("macos-15-intel", "x86_64") in pairs
 
     setup_py = next(s for s in macos_job["steps"] if str(s.get("uses", "")).startswith("actions/setup-python@"))
