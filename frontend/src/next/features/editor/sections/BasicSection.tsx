@@ -355,6 +355,17 @@ function CookieField({ editor, profileId }: { editor: Editor; profileId: string 
   );
 }
 
+function compareKernelVersions(a: string, b: string): number {
+  const pa = a.split(".").map((part) => Number.parseInt(part, 10) || 0);
+  const pb = b.split(".").map((part) => Number.parseInt(part, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
 function KernelVersionPicker({
   selectedVersion,
   lockedVersion,
@@ -368,23 +379,54 @@ function KernelVersionPicker({
 }) {
   const installed = kernelChoices?.installed_kernels ?? [];
   const openSourceKernels = installed.filter((k) => !k.pro);
-  const proKernels = installed.filter((k) => k.pro);
+  const proKernels = [...installed.filter((k) => k.pro)].sort((a, b) => compareKernelVersions(b.version, a.version));
   const defaultActiveVer = kernelChoices?.version || installed.find((k) => k.in_use)?.version || "";
   const isFreeTier = kernelChoices?.license?.tier === "free";
 
   if (lockedVersion) {
     const matched = installed.find((k) => k.version === lockedVersion);
     const isOss = matched ? !matched.pro : Number.parseInt(lockedVersion, 10) > 0 && Number.parseInt(lockedVersion, 10) < 150;
+    const newestPro = proKernels[0] ?? null;
+    const canUpgradePro = !isOss && newestPro !== null && compareKernelVersions(newestPro.version, lockedVersion) > 0;
+    const pendingUpgrade =
+      canUpgradePro &&
+      selectedVersion !== "" &&
+      selectedVersion !== lockedVersion &&
+      compareKernelVersions(selectedVersion, lockedVersion) > 0;
+
     return (
       <FormField
         label="防检测内核版本"
-        description="已经打开使用过的环境会固定原内核版本，防止跨版本降级导致已登录 Cookie 失效或指纹突变。"
+        description={
+          canUpgradePro
+            ? "已打开的环境默认固定原内核（禁止降级以防 Cookie 损坏）。若旧版 Pro 内核已被官方停用导致启动报 78，可升级到新版 Pro 内核，所有登录态与 Cookie 会完整保留。"
+            : "已经打开使用过的环境会固定原内核版本，防止跨版本降级导致已登录 Cookie 失效或指纹突变。"
+        }
       >
         <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-surface-2 px-3 py-2 text-xs text-fg">
-          <span className="font-mono font-semibold">{lockedVersion}</span>
-          <Badge tone={isOss ? "success" : "info"}>
-            {isOss ? "开源免授权 · 不占名额 · 可无限多开" : "Pro 授权内核 · 已锁定保护"}
-          </Badge>
+          {pendingUpgrade ? (
+            <>
+              <span className="font-mono text-fg-3 line-through">{lockedVersion}</span>
+              <span aria-hidden className="text-fg-3">→</span>
+              <span className="font-mono font-semibold text-success">{selectedVersion}</span>
+              <Badge tone="success">保存后升级到新版 Pro（保留登录态与 Cookie）</Badge>
+              <Button type="button" size="sm" variant="ghost" onClick={() => onChange(lockedVersion)}>
+                恢复原版本
+              </Button>
+            </>
+          ) : (
+            <>
+              <span className="font-mono font-semibold">{lockedVersion}</span>
+              <Badge tone={isOss ? "success" : "info"}>
+                {isOss ? "开源免授权 · 不占名额 · 可无限多开" : "Pro 授权内核 · 已锁定保护"}
+              </Badge>
+              {canUpgradePro && newestPro && (
+                <Button type="button" size="sm" variant="primary" onClick={() => onChange(newestPro.version)}>
+                  {`升级到 ${newestPro.version}`}
+                </Button>
+              )}
+            </>
+          )}
         </div>
       </FormField>
     );

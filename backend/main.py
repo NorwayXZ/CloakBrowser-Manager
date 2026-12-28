@@ -110,6 +110,8 @@ from .models import (
     KernelLicenseKeyRequest,
     KernelOverviewResponse,
     KernelSettingsModel,
+    KernelUpgradeProfilesRequest,
+    KernelUpgradeProfilesResponse,
     LicenseSeatStatusResponse,
     LlmSettingsModel,
     MailAddressCreate,
@@ -3721,6 +3723,23 @@ async def delete_kernel_version(name: str):
     except kernel.KernelError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"ok": True, "freed_bytes": freed}
+
+
+@app.post("/api/kernel/upgrade-profiles", response_model=KernelUpgradeProfilesResponse)
+async def upgrade_kernel_profiles(req: KernelUpgradeProfilesRequest | None = None):
+    payload = req or KernelUpgradeProfilesRequest()
+    running_ids = set(browser_mgr.running.keys())
+    try:
+        result = await asyncio.to_thread(
+            kernel.upgrade_bound_profiles,
+            from_version=payload.from_version,
+            target_version=payload.target_version,
+            running_profile_ids=running_ids,
+        )
+    except kernel.KernelError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    overview = await asyncio.to_thread(_kernel_overview_response)
+    return KernelUpgradeProfilesResponse(**result, overview=overview)
 
 
 @app.post("/api/kernel/update", response_model=BrowserUpdateResponse)

@@ -477,3 +477,129 @@ def delete_kernel(name: str) -> int:
     size = _dir_size(target)
     shutil.rmtree(target)
     return size
+
+
+def _parse_version_tuple(version: str | None) -> tuple[int, ...] | None:
+    core = _version_core((version or "").strip())
+    if not core:
+        return None
+    parts = core.split(".")
+    if not parts or not all(part.isdigit() for part in parts):
+        return None
+    return tuple(int(part) for part in parts)
+
+
+def _normalize_kernel_version_arg(raw: str | None) -> str | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    match = KERNEL_DIR_RE.fullmatch(text)
+    if match:
+        return match.group(1)
+    core = _version_core(text)
+    if _parse_version_tuple(core) is None:
+        raise KernelError(f"无法识别的内核版本号：{text}")
+    return core
+
+
+def upgrade_bound_profiles(
+    *,
+    from_version: str | None = None,
+    target_version: str | None = None,
+    running_profile_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Upgrade profiles pinned to older Pro kernels onto a newer installed Pro kernel.
+
+    Never touches open-source (non-Pro, e.g. 145) profiles, system_chrome, webkit,
+    or currently running profiles. Cookies, logins and fingerprint seeds remain intact.
+    """
+    from cloakbrowser.config import get_cache_dir
+    from . import database as db
+
+    license_state = resolve_license()
+    cache_dir = get_cache_dir()
+    binary = effective_binary(license_state)
+    installed = list_installed(cache_dir, binary.get("cache_dir"))
+    pro_kernels = [item for item in installed if item.pro]
+
+    requested_target = _normalize_kernel_version_arg(target_version)
+    if requested_target:
+        matched_target = next((item for item in pro_kernels if item.version == requested_target), None)
+        if matched_target is None:
+            raise KernelError(f"本机未找到目标 Pro 内核 {requested_target}，请先点击“立即更新”下载。")
+        resolved_target = matched_target.version
+    else:
+        active_ver = _version_core(binary.get("version"))
+        active_pro = next((item for item in pro_kernels if item.version == active_ver), None)
+        chosen = active_pro or (pro_kernels[0] if pro_kernels else None)
+        if chosen is None:
+            raise KernelError("本机还没有可用的新版 Pro 内核，请先点击“立即更新”下载。")
+        resolved_target = chosen.version
+
+    target_tuple = _parse_version_tuple(resolved_target)
+    assert target_tuple is not None
+
+    requested_from = _normalize_kernel_version_arg(from_version)
+    if requested_from:
+        from_tuple = _parse_version_tuple(requested_from)
+        assert from_tuple is not None
+        if from_tuple >= target_tuple:
+            raise KernelError(f"只能向更高版本的 Pro 内核升级（{requested_from} 不能升级到 {resolved_target}）。")
+        if from_tuple[0] < 150:
+            raise KernelError(f"内核 {requested_from} 是开源免授权版，不支持批量迁移到 Pro 内核。")
+
+    running_ids = set(running_profile_ids or ())
+    profiles = [*db.list_profiles(), *db.list_deleted_profiles()]
+    upgraded_count = 0
+    skipped_running_count = 0
+
+    for profile in profiles:
+        if profile.get("browser_engine") in {"system_chrome", "webkit"}:
+            continue
+        bound = (profile.get("kernel_version") or "").strip() or read_profile_last_version(
+            profile.get("user_data_dir")
+        )
+        if not bound:
+            continue
+        exe, resolved = resolve_cached_kernel_binary(
+            bound,
+            cache_dir=cache_dir,
+            prefer_pro=license_state.entitled_pro,
+            use_cache=False,
+        )
+        bound_ver = _version_core(resolved or bound)
+        bound_tuple = _parse_version_tuple(bound_ver)
+        if not bound_ver or bound_tuple is None:
+            continue
+        is_pro = ("-pro" in os.fspath(exe)) if exe is not None else (bound_tuple[0] >= 150)
+        if not is_pro:
+            continue
+        if bound_tuple >= target_tuple:
+            continue
+        if requested_from and requested_from not in {bound_ver, _version_core(bound)}:
+            continue
+        if profile["id"] in running_ids:
+            skipped_running_count += 1
+            continue
+        db.set_profile_kernel_version(profile["id"], resolved_target)
+        upgraded_count += 1
+
+    if upgraded_count > 0 and skipped_running_count == 0:
+        message = f"已将 {upgraded_count} 个旧版 Pro 环境升级到 {resolved_target}（登录态与 Cookie 均已保留）。"
+    elif upgraded_count > 0 and skipped_running_count > 0:
+        message = (
+            f"已将 {upgraded_count} 个旧版 Pro 环境升级到 {resolved_target}；"
+            f"另有 {skipped_running_count} 个运行中的环境已跳过，关闭后再点一次即可升级。"
+        )
+    elif skipped_running_count > 0:
+        message = f"有 {skipped_running_count} 个旧版 Pro 环境正在运行，请先关闭后再升级。"
+    else:
+        message = f"没有需要升级到 {resolved_target} 的旧版 Pro 环境。"
+
+    return {
+        "ok": True,
+        "target_version": resolved_target,
+        "upgraded_count": upgraded_count,
+        "skipped_running_count": skipped_running_count,
+        "message": message,
+    }

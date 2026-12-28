@@ -180,10 +180,49 @@ def license_host_reachable(timeout: float = LICENSE_PROBE_TIMEOUT_SECONDS) -> bo
     return reachable
 
 
-def _raise_if_exited(process: subprocess.Popen[Any]) -> None:
+def _version_tuple(version: str | None) -> tuple[int, ...] | None:
+    core = _version_core((version or "").strip())
+    if not core or not re.fullmatch(r"\d+(?:\.\d+){1,4}", core):
+        return None
+    return tuple(int(part) for part in core.split("."))
+
+
+def _retired_pro_kernel_reason(
+    kernel_version: str | None,
+    *,
+    host_reachable: bool | None = None,
+) -> str | None:
+    """When exit 78 hits an older Pro kernel while cloakbrowser.dev is reachable,
+    explain that CloakBrowser retired that older Pro build instead of blaming
+    the user's network."""
+    bound_core = _version_core((kernel_version or "").strip())
+    bound_tuple = _version_tuple(bound_core)
+    if not bound_core or bound_tuple is None or bound_tuple[0] < 150:
+        return None
+    try:
+        active_core = _version_core(get_effective_chromium_version())
+    except Exception:
+        active_core = None
+    active_tuple = _version_tuple(active_core)
+    if not active_core or active_tuple is None or bound_tuple >= active_tuple:
+        return None
+    reachable = host_reachable if host_reachable is not None else license_host_reachable(timeout=1.5)
+    if not reachable:
+        return None
+    return (
+        f"启动失败：当前环境绑定的旧版 Pro 内核（{bound_core}）已被 CloakBrowser 官方停用（退出码 78）；"
+        f"请到「编辑环境」或「设置 › 浏览器内核」一键升级到最新内核（{active_core}），升级会保留登录态和 Cookie"
+    )
+
+
+def _raise_if_exited(
+    process: subprocess.Popen[Any],
+    *,
+    kernel_version: str | None = None,
+) -> None:
     returncode = process.poll()
     if isinstance(returncode, int):
-        reason = _browser_exit_reason(returncode)
+        reason = _browser_exit_reason(returncode, kernel_version=kernel_version)
         if returncode == 0:
             reason = "启动失败：浏览器在启动阶段已关闭"
         raise BrowserLaunchError(reason)
@@ -198,9 +237,18 @@ class CookiePullError(RuntimeError):
     """A running browser's cookies cannot be read right now; say why."""
 
 
-def _browser_exit_reason(returncode: int | None) -> str:
+def _browser_exit_reason(
+    returncode: int | None,
+    *,
+    kernel_version: str | None = None,
+    host_reachable: bool | None = None,
+) -> str:
     if returncode in (0, None):
         return "正常关闭"
+    if returncode == 78:
+        retired = _retired_pro_kernel_reason(kernel_version, host_reachable=host_reachable)
+        if retired:
+            return retired
     return LICENSE_EXIT_REASONS.get(returncode, f"异常退出（代码 {returncode}）")
 
 
@@ -1606,6 +1654,7 @@ async def _connect_over_cdp_when_ready(
     process: subprocess.Popen[Any],
     *,
     timeout: float | None = None,
+    kernel_version: str | None = None,
 ) -> Any:
     timeout = CDP_READY_TIMEOUT if timeout is None else timeout
     endpoint = f"http://127.0.0.1:{cdp_port}"
@@ -1616,7 +1665,9 @@ async def _connect_over_cdp_when_ready(
             # The kernel's license exits (76 = seat taken, …) are final: say so in
             # the user's words instead of a bare code that the caller would retry.
             if process.returncode in LICENSE_EXIT_REASONS:
-                raise BrowserLaunchError(LICENSE_EXIT_REASONS[process.returncode])
+                raise BrowserLaunchError(
+                    _browser_exit_reason(process.returncode, kernel_version=kernel_version)
+                )
             raise RuntimeError(
                 f"System Chrome exited before CDP became ready (code {process.returncode})"
             )
@@ -1770,7 +1821,9 @@ async def _launch_cloakbrowser_persistent_context_async(
             binary_path=binary_path,
             kernel_version=kernel_version,
         )
-        browser = await _connect_over_cdp_when_ready(pw, cdp_port, process)
+        browser = await _connect_over_cdp_when_ready(
+            pw, cdp_port, process, kernel_version=kernel_version,
+        )
         if not browser.contexts:
             raise RuntimeError("CloakBrowser did not expose a default browser context")
         context = browser.contexts[0]
@@ -2913,7 +2966,7 @@ class BrowserManager:
             if isinstance(returncode, int):
                 await self._on_browser_closed(
                     pid,
-                    exit_reason=_browser_exit_reason(returncode),
+                    exit_reason=_browser_exit_reason(returncode, kernel_version=running.kernel_version),
                 )
                 reaped.append(pid)
                 continue
@@ -3916,6 +3969,7 @@ class BrowserManager:
                             browser_process,
                             user_data_dir,
                             settle_seconds=0.0 if is_non_pro_launch else None,
+                            kernel_version=profile_kernel_version or effective_kernel_ver or None,
                         )
                     )
             else:
@@ -4276,9 +4330,11 @@ class BrowserManager:
         if returncode is None:
             raw_rc = getattr(process, "returncode", None)
             returncode = raw_rc if isinstance(raw_rc, int) else None
+        running_entry = self.running.get(profile_id)
+        running_kv = running_entry.kernel_version if isinstance(running_entry, RunningProfile) else None
         await self._on_browser_closed(
             profile_id,
-            exit_reason=_browser_exit_reason(returncode),
+            exit_reason=_browser_exit_reason(returncode, kernel_version=running_kv),
         )
 
     async def _license_route_args(
@@ -4361,6 +4417,7 @@ class BrowserManager:
         user_data_dir: Path,
         *,
         settle_seconds: float | None = None,
+        kernel_version: str | None = None,
     ) -> bool:
         """Return once the browser has opened its profile; raise if it exits first.
 
@@ -4371,20 +4428,20 @@ class BrowserManager:
         """
         if not (self.runtime.host_os in {"macos", "windows"} and self.runtime.runtime_mode == "native"):
             await asyncio.sleep(CLOAKBROWSER_LICENSE_STARTUP_GRACE)
-            _raise_if_exited(process)
+            _raise_if_exited(process, kernel_version=kernel_version)
             return False
         effective_settle = MAC_STARTUP_SETTLE_SECONDS if settle_seconds is None else settle_seconds
         deadline = time.monotonic() + MAC_STARTUP_OPEN_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
-            _raise_if_exited(process)
+            _raise_if_exited(process, kernel_version=kernel_version)
             opened = await asyncio.to_thread(profile_files_open, process.pid, user_data_dir)
             if opened is None or opened:
                 if MAC_STARTUP_POLL_SECONDS > 0 and effective_settle > 0:
                     await asyncio.sleep(effective_settle)
-                    _raise_if_exited(process)
+                    _raise_if_exited(process, kernel_version=kernel_version)
                 return bool(opened)  # open, or lsof cannot tell: never hold a launch on a guess
             await asyncio.sleep(MAC_STARTUP_POLL_SECONDS)
-        _raise_if_exited(process)
+        _raise_if_exited(process, kernel_version=kernel_version)
         await _terminate_process_async(process)
         raise BrowserLaunchError(
             f"启动失败：浏览器 {int(MAC_STARTUP_OPEN_TIMEOUT_SECONDS)} 秒内没有打开窗口"

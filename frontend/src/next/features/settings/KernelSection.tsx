@@ -1,12 +1,23 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, Cpu, Download, RefreshCw, Save, Trash2 } from "lucide-react";
+import { ArrowUpCircle, CheckCircle2, Cpu, Download, RefreshCw, Save, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Badge, Banner, Button, ErrorState, FormField, Input, KeyValueList, Section, Select, Skeleton, Switch, Table, TD, TH, THead, TR, useConfirm, useToast } from "../../ui";
 import { useManagerStatus } from "../app/api";
 import { formatBytes, message, settingsApi, settingsKeys, useKernel, type KernelLicense, type KernelOverview, type KernelSettings } from "./api";
 
-type Busy = "check" | "update" | "save" | "license-save" | "license-remove" | "delete" | null;
+type Busy = "check" | "update" | "save" | "license-save" | "license-remove" | "delete" | "upgrade-profiles" | null;
 type Notice = { tone: "success" | "info" | "danger"; text: string };
+
+function compareKernelVersions(a: string, b: string): number {
+  const pa = a.split(".").map((part) => Number.parseInt(part, 10) || 0);
+  const pb = b.split(".").map((part) => Number.parseInt(part, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
 
 function formatKernelPlatform(platform: string | null | undefined): string {
   switch (platform) {
@@ -168,12 +179,41 @@ function KernelPanel({ info, refreshing, onRefresh }: { info: KernelOverview; re
     });
   };
 
+  const upgradeProfiles = async (fromVersion: string | null, count: number, targetVersion: string) => {
+    const ok = await confirm({
+      title: fromVersion ? `将 ${count} 个 ${fromVersion} 环境升级到 ${targetVersion}？` : `一键升级全部 ${count} 个旧版 Pro 环境到 ${targetVersion}？`,
+      description: "所有账号登录态、Cookie、书签与设备种子都会完整保留（不动 145 开源版和 iPhone 环境）；升级后可删除不再使用的旧内核释放磁盘空间。",
+      confirmLabel: `升级到 ${targetVersion}`,
+    });
+    if (!ok) return;
+    await run("upgrade-profiles", async () => {
+      const result = await settingsApi.upgradeKernelProfiles({
+        from_version: fromVersion,
+        target_version: targetVersion,
+      });
+      apply(result.overview);
+      void queryClient.invalidateQueries({ queryKey: ["profiles"] });
+      return { tone: result.upgraded_count > 0 ? "success" : "info", text: result.message };
+    });
+  };
+
   const license = licenseText(info.license);
   const oldKernels = info.installed_kernels.filter((item) => !item.in_use);
   const reclaimable = oldKernels.reduce((sum, item) => sum + item.size_bytes, 0);
   const changed = JSON.stringify(draft) !== JSON.stringify(info.settings);
   const pinChoices = info.installed_kernels.filter((item) => item.pro === (info.license.tier === "paid"));
   const verified = info.license.tier === "free" || info.license.tier === "paid";
+  const installedProKernels = [...info.installed_kernels.filter((item) => item.pro)].sort((a, b) => compareKernelVersions(b.version, a.version));
+  const activeProKernel =
+    installedProKernels.find((item) => info.version && item.version === info.version) ??
+    installedProKernels[0] ??
+    null;
+  const outdatedProKernels = activeProKernel
+    ? installedProKernels.filter(
+        (item) => compareKernelVersions(item.version, activeProKernel.version) < 0 && (item.profiles_count ?? 0) > 0,
+      )
+    : [];
+  const outdatedProProfileCount = outdatedProKernels.reduce((sum, item) => sum + (item.profiles_count ?? 0), 0);
 
   return (
     <div className="flex flex-col gap-5">
@@ -319,6 +359,28 @@ function KernelPanel({ info, refreshing, onRefresh }: { info: KernelOverview; re
           </Button>
         }
       >
+        {outdatedProProfileCount > 0 && activeProKernel && (
+          <div className="mb-4">
+            <Banner
+              tone="warning"
+              title={`有 ${outdatedProProfileCount} 个环境仍绑定在旧版 Pro 内核`}
+              action={
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon={<ArrowUpCircle className="h-3.5 w-3.5" />}
+                  loading={busy === "upgrade-profiles"}
+                  disabled={busy !== null}
+                  onClick={() => void upgradeProfiles(null, outdatedProProfileCount, activeProKernel.version)}
+                >
+                  {`一键升级全部旧环境到 ${activeProKernel.version}`}
+                </Button>
+              }
+            >
+              CloakBrowser 官方会陆续停用旧版 Pro 内核（导致启动闪退报退出码 78）。升级到 {activeProKernel.version} 会完整保留登录态、Cookie 与设备指纹，迁移后还可直接删除旧内核释放空间。
+            </Banner>
+          </div>
+        )}
         {info.installed_kernels.length === 0 ? (
           <p className="text-sm text-fg-2">还没有下载内核，第一次启动防检测浏览器时会自动下载。</p>
         ) : (
@@ -327,48 +389,68 @@ function KernelPanel({ info, refreshing, onRefresh }: { info: KernelOverview; re
               <TR>
                 <TH>版本</TH>
                 <TH className="w-28 text-right">大小</TH>
-                <TH className="w-28">
+                <TH className="w-44">
                   <span className="sr-only">操作</span>
                 </TH>
               </TR>
             </THead>
             <tbody>
-              {info.installed_kernels.map((item) => (
-                <TR key={item.name}>
-                  <TD>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono font-medium text-fg">{item.version}</span>
-                      <Badge>{item.pro ? "Pro" : "免费版"}</Badge>
-                      {!item.pro && <Badge tone="accent">不占名额</Badge>}
-                      {item.in_use && (
-                        <Badge tone="success">
-                          <CheckCircle2 className="h-3 w-3" aria-hidden />
-                          正在使用
-                        </Badge>
+              {info.installed_kernels.map((item) => {
+                const canMigratePro =
+                  item.pro &&
+                  activeProKernel !== null &&
+                  compareKernelVersions(item.version, activeProKernel.version) < 0 &&
+                  (item.profiles_count ?? 0) > 0;
+                return (
+                  <TR key={item.name}>
+                    <TD>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono font-medium text-fg">{item.version}</span>
+                        <Badge>{item.pro ? "Pro" : "免费版"}</Badge>
+                        {!item.pro && <Badge tone="accent">不占名额</Badge>}
+                        {item.in_use && (
+                          <Badge tone="success">
+                            <CheckCircle2 className="h-3 w-3" aria-hidden />
+                            正在使用
+                          </Badge>
+                        )}
+                        {(item.profiles_count ?? 0) > 0 && (
+                          <Badge>{item.profiles_count} 个环境保持</Badge>
+                        )}
+                      </div>
+                    </TD>
+                    <TD className="tabular text-right text-fg-2">{formatBytes(item.size_bytes)}</TD>
+                    <TD className="text-right">
+                      {canMigratePro && activeProKernel ? (
+                        <Button
+                          size="sm"
+                          icon={<ArrowUpCircle className="h-3.5 w-3.5" />}
+                          loading={busy === "upgrade-profiles"}
+                          disabled={busy !== null}
+                          aria-label={`迁移内核 ${item.version} 的环境到 ${activeProKernel.version}`}
+                          onClick={() => void upgradeProfiles(item.version, item.profiles_count ?? 0, activeProKernel.version)}
+                        >
+                          迁移到新版
+                        </Button>
+                      ) : (
+                        !item.in_use && (
+                          <Button
+                            size="sm"
+                            variant="danger-ghost"
+                            icon={<Trash2 className="h-3.5 w-3.5" />}
+                            disabled={busy !== null || running > 0}
+                            title={running > 0 ? "请先关闭所有浏览器" : undefined}
+                            aria-label={`删除内核 ${item.version}`}
+                            onClick={() => void remove(item.name, item.version)}
+                          >
+                            删除
+                          </Button>
+                        )
                       )}
-                      {(item.profiles_count ?? 0) > 0 && (
-                        <Badge>{item.profiles_count} 个环境保持</Badge>
-                      )}
-                    </div>
-                  </TD>
-                  <TD className="tabular text-right text-fg-2">{formatBytes(item.size_bytes)}</TD>
-                  <TD className="text-right">
-                    {!item.in_use && (
-                      <Button
-                        size="sm"
-                        variant="danger-ghost"
-                        icon={<Trash2 className="h-3.5 w-3.5" />}
-                        disabled={busy !== null || running > 0}
-                        title={running > 0 ? "请先关闭所有浏览器" : undefined}
-                        aria-label={`删除内核 ${item.version}`}
-                        onClick={() => void remove(item.name, item.version)}
-                      >
-                        删除
-                      </Button>
-                    )}
-                  </TD>
-                </TR>
-              ))}
+                    </TD>
+                  </TR>
+                );
+              })}
             </tbody>
           </Table>
         )}

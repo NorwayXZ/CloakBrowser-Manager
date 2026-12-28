@@ -1074,4 +1074,61 @@ describe("settings › about and update", () => {
     await open("/settings/kernel", [{ path: "/api/kernel", respond: overview({ platform: "darwin-x64" }) }], "浏览器内核");
     expect(await screen.findByText("macOS Intel (darwin-x64)")).toBeInTheDocument();
   });
+
+  it("shows one-click upgrade banner for outdated Pro kernels and unlocks deletion after migration", async () => {
+    const before = overview({
+      version: "159.0.8154.58.1",
+      license: { tier: "free", plan: "free", can_pin: false, key_stored: true, expires: null, key_source: "file" },
+      installed_kernels: [
+        { name: "chromium-159.0.8154.58.1-pro", version: "159.0.8154.58.1", pro: true, size_bytes: 400 * MB, in_use: true, profiles_count: 11 },
+        { name: "chromium-158.0.8127.36.1-pro", version: "158.0.8127.36.1", pro: true, size_bytes: 390 * MB, in_use: true, profiles_count: 32 },
+        { name: "chromium-145.0.7632.109.2", version: "145.0.7632.109.2", pro: false, size_bytes: 350 * MB, in_use: true, profiles_count: 2 },
+      ],
+    });
+    const after = overview({
+      version: "159.0.8154.58.1",
+      license: { tier: "free", plan: "free", can_pin: false, key_stored: true, expires: null, key_source: "file" },
+      installed_kernels: [
+        { name: "chromium-159.0.8154.58.1-pro", version: "159.0.8154.58.1", pro: true, size_bytes: 400 * MB, in_use: true, profiles_count: 43 },
+        { name: "chromium-158.0.8127.36.1-pro", version: "158.0.8127.36.1", pro: true, size_bytes: 390 * MB, in_use: false, profiles_count: 0 },
+        { name: "chromium-145.0.7632.109.2", version: "145.0.7632.109.2", pro: false, size_bytes: 350 * MB, in_use: true, profiles_count: 2 },
+      ],
+    });
+    let current = before;
+    const { fetchMock } = await open(
+      "/settings/kernel",
+      [
+        { path: "/api/kernel", respond: () => current },
+        {
+          method: "POST",
+          path: "/api/kernel/upgrade-profiles",
+          respond: () => {
+            current = after;
+            return {
+              ok: true,
+              target_version: "159.0.8154.58.1",
+              upgraded_count: 32,
+              skipped_running_count: 0,
+              message: "已将 32 个旧版 Pro 环境升级到 159.0.8154.58.1（登录态与 Cookie 均已保留）。",
+              overview: after,
+            };
+          },
+        },
+      ],
+      "浏览器内核",
+    );
+
+    expect(await screen.findByText("有 32 个环境仍绑定在旧版 Pro 内核")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "迁移内核 158.0.8127.36.1 的环境到 159.0.8154.58.1" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /迁移内核 145\.0\.7632\.109\.2/ })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "一键升级全部旧环境到 159.0.8154.58.1" }));
+    await confirmWith("升级到 159.0.8154.58.1");
+
+    expect(await screen.findByText(/已将 32 个旧版 Pro 环境升级到 159\.0\.8154\.58\.1/)).toBeInTheDocument();
+    expect(bodies(fetchMock, "POST", "/api/kernel/upgrade-profiles")).toEqual([
+      { from_version: null, target_version: "159.0.8154.58.1" },
+    ]);
+    expect(await screen.findByRole("button", { name: "删除内核 158.0.8127.36.1" })).toBeInTheDocument();
+  });
 });

@@ -209,6 +209,27 @@ async def test_start_wait_reports_the_license_failure(monkeypatch, tmp_path: Pat
 
 
 @pytest.mark.asyncio
+async def test_start_wait_reports_retired_old_pro_kernel_on_exit_78(monkeypatch, tmp_path: Path):
+    manager = BrowserManager(RuntimeConfig("macos", "native", "native-window", tmp_path))
+    monkeypatch.setattr(module, "MAC_STARTUP_POLL_SECONDS", 0)
+    monkeypatch.setattr(module, "profile_files_open", lambda *_a: False)
+    monkeypatch.setattr(module, "get_effective_chromium_version", lambda: "159.0.8154.58.1")
+    monkeypatch.setattr(module, "license_host_reachable", lambda **_kw: True)
+
+    with pytest.raises(module.BrowserLaunchError, match=r"旧版 Pro 内核（158\.0\.8127\.36\.1）已被 CloakBrowser 官方停用.*159\.0\.8154\.58\.1"):
+        await manager._wait_for_manual_start(
+            _starting_process(exit_after=2, code=78),
+            tmp_path,
+            kernel_version="158.0.8127.36.1",
+        )
+
+    # Same exit 78 when already on latest or when license host is unreachable still blames network.
+    assert "授权服务器" in module._browser_exit_reason(78, kernel_version="159.0.8154.58.1", host_reachable=True)
+    assert "授权服务器" in module._browser_exit_reason(78, kernel_version="158.0.8127.36.1", host_reachable=False)
+    assert "授权服务器" in module._browser_exit_reason(78, kernel_version="145.0.7632.109.2", host_reachable=True)
+
+
+@pytest.mark.asyncio
 async def test_start_wait_returns_once_the_profile_is_open(monkeypatch, tmp_path: Path):
     manager = BrowserManager(RuntimeConfig("macos", "native", "native-window", tmp_path))
     monkeypatch.setattr(module, "MAC_STARTUP_POLL_SECONDS", 0)

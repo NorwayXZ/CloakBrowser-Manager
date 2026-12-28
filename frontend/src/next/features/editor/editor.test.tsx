@@ -764,4 +764,37 @@ describe("Windows host parity", () => {
     expect(screen.queryByRole("option", { name: /Apple WebKit/ })).not.toBeInTheDocument();
     await expectNoAxeViolations(container);
   });
+
+  it("allows upgrading an opened older Pro profile forward to the newest Pro kernel while keeping OSS 145 locked", async () => {
+    profiles = [
+      makeProfile({
+        ...EXISTING,
+        browser_engine: "cloakbrowser",
+        kernel_version: "158.0.8127.36.1",
+        last_opened_at: "2026-12-27T10:00:00+00:00",
+      }),
+    ];
+    const kernelRoute = {
+      path: "/api/kernel",
+      respond: {
+        version: "159.0.8154.58.1",
+        license: { tier: "free", plan: "free", can_pin: false, key_stored: true },
+        installed_kernels: [
+          { name: "chromium-159.0.8154.58.1-pro", version: "159.0.8154.58.1", pro: true, size_bytes: 100, in_use: true, profiles_count: 11 },
+          { name: "chromium-158.0.8127.36.1-pro", version: "158.0.8127.36.1", pro: true, size_bytes: 100, in_use: true, profiles_count: 32 },
+          { name: "chromium-145.0.7632.109.2", version: "145.0.7632.109.2", pro: false, size_bytes: 100, in_use: false, profiles_count: 0 },
+        ],
+      },
+    };
+    const { fetchMock } = await openEditor("/profiles/profile-1/edit", "macos", [2560, 1440], [kernelRoute]);
+
+    const upgradeBtn = await screen.findByRole("button", { name: "升级到 159.0.8154.58.1" });
+    fireEvent.click(upgradeBtn);
+    expect(screen.getByText(/保存后升级到新版 Pro/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "恢复原版本" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /^保存/ }));
+    await waitFor(() => expect(saved(fetchMock, "PUT")).toBeDefined());
+    expect(saved(fetchMock, "PUT").kernel_version).toBe("159.0.8154.58.1");
+  });
 });

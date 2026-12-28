@@ -9,6 +9,7 @@ export type KernelOverview = Schemas["KernelOverviewResponse"];
 export type KernelSettings = Schemas["KernelSettingsModel"];
 export type KernelLicense = Schemas["KernelLicenseResponse"];
 export type KernelCheck = Schemas["KernelCheckResponse"];
+export type KernelUpgradeProfiles = Schemas["KernelUpgradeProfilesResponse"];
 export type BrowserUpdate = Schemas["BrowserUpdateResponse"];
 export type ManagerUpdate = Schemas["ManagerUpdateResponse"];
 export type AutomationHours = Schemas["AutomationHoursResponse"];
@@ -108,6 +109,8 @@ export const settingsApi = {
   saveLicense: (key: string) => request<KernelOverview>("/api/kernel/license", { method: "POST", body: { license_key: key }, timeoutMs: 60_000 }),
   removeLicense: () => request<KernelOverview>("/api/kernel/license", { method: "DELETE" }),
   deleteKernel: (name: string) => request<{ ok: boolean; freed_bytes: number }>(`/api/kernel/versions/${enc(name)}`, { method: "DELETE", timeoutMs: 60_000 }),
+  upgradeKernelProfiles: (body?: { from_version?: string | null; target_version?: string | null }) =>
+    request<KernelUpgradeProfiles>("/api/kernel/upgrade-profiles", { method: "POST", body: body ?? {}, timeoutMs: 60_000 }),
 
   llm: () => request<LlmSettings>("/api/settings/llm"),
   saveLlm: (body: LlmSettingsUpdate) => request<LlmSettings>("/api/settings/llm", { method: "PUT", body }),

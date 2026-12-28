@@ -864,6 +864,20 @@ class KernelCheckResponse(BaseModel):
     pinned: bool = False
 
 
+class KernelUpgradeProfilesRequest(BaseModel):
+    from_version: str | None = Field(default=None, max_length=80)
+    target_version: str | None = Field(default=None, max_length=80)
+
+
+class KernelUpgradeProfilesResponse(BaseModel):
+    ok: bool = True
+    target_version: str
+    upgraded_count: int = 0
+    skipped_running_count: int = 0
+    message: str
+    overview: KernelOverviewResponse
+
+
 class LicenseSeatStatusResponse(BaseModel):
     tier: Literal["none", "free", "paid", "invalid", "unknown"] = "unknown"
     plan: str | None = None

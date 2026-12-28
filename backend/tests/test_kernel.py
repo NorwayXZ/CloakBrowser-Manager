@@ -509,3 +509,73 @@ async def test_existing_profiles_keep_old_kernel_while_new_profiles_bind_latest(
     assert launched_calls[-1]["binary_path"] == exe_145
     assert launched_calls[-1]["kernel_version"] == "145.0.7632.109.2"
     assert running_145.uses_pro_seat is False
+
+
+def test_upgrade_bound_profiles_migrates_old_pro_and_unlocks_deletion(
+    app_client: TestClient, wrapper, monkeypatch: pytest.MonkeyPatch,
+):
+    from backend import cloak_runtime
+    from backend import database as db
+    from backend import main as main_mod
+
+    wrapper.license = FREE_KEY
+    _make_platform_kernel_exe(wrapper.cache, "chromium-156.0.8078.47.1-pro")
+    _make_platform_kernel_exe(wrapper.cache, "chromium-158.0.8127.36.1-pro")
+    exe_159 = _make_platform_kernel_exe(wrapper.cache, "chromium-159.0.8154.58.1-pro")
+    _make_platform_kernel_exe(wrapper.cache, "chromium-145.0.7632.109.2")
+    cloak_runtime._KERNEL_SCAN_CACHE.clear()
+    wrapper.effective = {
+        "version": "159.0.8154.58.1",
+        "cache_dir": str(exe_159.parents[3] if sys.platform == "darwin" else exe_159.parent),
+    }
+
+    p_156 = db.create_profile(name="Old 156", browser_engine="cloakbrowser", kernel_version="156.0.8078.47.1", platform="macos")
+    p_156_del = db.create_profile(name="Deleted 156", browser_engine="cloakbrowser", kernel_version="156.0.8078.47.1", platform="macos")
+    db.delete_profile(p_156_del["id"])
+    p_158 = db.create_profile(name="Old 158", browser_engine="cloakbrowser", kernel_version="158.0.8127.36.1", platform="macos")
+    p_158_running = db.create_profile(name="Running 158", browser_engine="cloakbrowser", kernel_version="158.0.8127.36.1", platform="macos")
+    p_145 = db.create_profile(name="OSS 145", browser_engine="cloakbrowser", kernel_version="145.0.7632.109.2", platform="macos")
+    p_chrome = db.create_profile(name="Native Chrome", browser_engine="system_chrome", platform="macos")
+
+    # 1. Targeted migration of 156 -> 159 migrates both active and soft-deleted 156 profiles,
+    # leaving 158, 145 OSS, and system_chrome untouched and unlocking deletion of 156.
+    res_156 = app_client.post(
+        "/api/kernel/upgrade-profiles",
+        json={"from_version": "156.0.8078.47.1", "target_version": "159.0.8154.58.1"},
+    )
+    assert res_156.status_code == 200
+    body_156 = res_156.json()
+    assert body_156["upgraded_count"] == 2
+    assert body_156["skipped_running_count"] == 0
+    assert body_156["target_version"] == "159.0.8154.58.1"
+    assert db.get_profile(p_156["id"])["kernel_version"] == "159.0.8154.58.1"
+    assert db.get_profile(p_156_del["id"])["kernel_version"] == "159.0.8154.58.1"
+    assert db.get_profile(p_158["id"])["kernel_version"] == "158.0.8127.36.1"
+    assert db.get_profile(p_145["id"])["kernel_version"] == "145.0.7632.109.2"
+    assert db.get_profile(p_chrome["id"])["kernel_version"] is None
+
+    by_name = {k["name"]: k for k in body_156["overview"]["installed_kernels"]}
+    assert by_name["chromium-156.0.8078.47.1-pro"]["profiles_count"] == 0
+    assert by_name["chromium-156.0.8078.47.1-pro"]["in_use"] is False
+    assert app_client.delete("/api/kernel/versions/chromium-156.0.8078.47.1-pro").status_code == 200
+
+    # 2. Bulk migration skips running profiles and never touches 145 OSS.
+    monkeypatch.setattr(main_mod.browser_mgr, "running", {p_158_running["id"]: object()})
+    res_all = app_client.post("/api/kernel/upgrade-profiles", json={})
+    assert res_all.status_code == 200
+    body_all = res_all.json()
+    assert body_all["upgraded_count"] == 1
+    assert body_all["skipped_running_count"] == 1
+    assert db.get_profile(p_158["id"])["kernel_version"] == "159.0.8154.58.1"
+    assert db.get_profile(p_158_running["id"])["kernel_version"] == "158.0.8127.36.1"
+    assert db.get_profile(p_145["id"])["kernel_version"] == "145.0.7632.109.2"
+
+    # 3. Refuses downgrade and refuses bulk-migrating open-source 145 onto Pro.
+    assert app_client.post(
+        "/api/kernel/upgrade-profiles",
+        json={"from_version": "159.0.8154.58.1", "target_version": "158.0.8127.36.1"},
+    ).status_code == 400
+    assert app_client.post(
+        "/api/kernel/upgrade-profiles",
+        json={"from_version": "145.0.7632.109.2", "target_version": "159.0.8154.58.1"},
+    ).status_code == 400

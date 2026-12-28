@@ -718,6 +718,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/kernel/upgrade-profiles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Upgrade Kernel Profiles */
+        post: operations["upgrade_kernel_profiles_api_kernel_upgrade_profiles_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/kernel/versions/{name}": {
         parameters: {
             query?: never;
@@ -2909,6 +2926,36 @@ export interface components {
              * @enum {string}
              */
             release_channel: "stable" | "preview";
+        };
+        /** KernelUpgradeProfilesRequest */
+        KernelUpgradeProfilesRequest: {
+            /** From Version */
+            from_version?: string | null;
+            /** Target Version */
+            target_version?: string | null;
+        };
+        /** KernelUpgradeProfilesResponse */
+        KernelUpgradeProfilesResponse: {
+            /** Message */
+            message: string;
+            /**
+             * Ok
+             * @default true
+             */
+            ok: boolean;
+            overview: components["schemas"]["KernelOverviewResponse"];
+            /**
+             * Skipped Running Count
+             * @default 0
+             */
+            skipped_running_count: number;
+            /** Target Version */
+            target_version: string;
+            /**
+             * Upgraded Count
+             * @default 0
+             */
+            upgraded_count: number;
         };
         /** LaunchRequest */
         LaunchRequest: {
@@ -5500,6 +5547,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BrowserUpdateResponse"];
+                };
+            };
+        };
+    };
+    upgrade_kernel_profiles_api_kernel_upgrade_profiles_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["KernelUpgradeProfilesRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["KernelUpgradeProfilesResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
